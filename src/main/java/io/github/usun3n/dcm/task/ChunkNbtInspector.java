@@ -126,9 +126,9 @@ public final class ChunkNbtInspector {
         md.update(canonical(tag.getCompound("structures")).getBytes(StandardCharsets.UTF_8));
 
         if (e.includeDecoration()) {
-            hashSortedList(md, tag.getList("block_entities", Tag.TAG_COMPOUND), false);
-            hashSortedList(md, tag.getList("block_ticks", Tag.TAG_COMPOUND), false);
-            hashSortedList(md, tag.getList("fluid_ticks", Tag.TAG_COMPOUND), false);
+            hashSortedList(md, tag.getList("block_entities", Tag.TAG_COMPOUND));
+            hashSortedList(md, tag.getList("block_ticks", Tag.TAG_COMPOUND));
+            hashSortedList(md, tag.getList("fluid_ticks", Tag.TAG_COMPOUND));
             ListTag entities = tag.getList("entities", Tag.TAG_COMPOUND);
             for (int i = 0; i < entities.size(); i++) {
                 String id = entities.getCompound(i).getString("id");
@@ -136,7 +136,18 @@ public final class ChunkNbtInspector {
                     throw new InvalidChunkException("entity " + id + " not allowed");
                 }
             }
-            hashSortedList(md, entities, true);
+            // Entities spawned by structures get random UUIDs and random spawn bonuses even in vanilla:
+            // compare only what was spawned where.
+            List<String> keys = new ArrayList<>();
+            for (int i = 0; i < entities.size(); i++) {
+                CompoundTag c = entities.getCompound(i);
+                ListTag pos = c.getList("Pos", Tag.TAG_DOUBLE);
+                keys.add(c.getString("id") + "@" + (pos.size() == 3
+                        ? (int) Math.floor(pos.getDouble(0)) + "," + (int) Math.floor(pos.getDouble(1)) + ","
+                        + (int) Math.floor(pos.getDouble(2)) : "?"));
+            }
+            keys.sort(null);
+            md.update(String.join("\n", keys).getBytes(StandardCharsets.UTF_8));
         }
         ByteBuffer d = ByteBuffer.wrap(md.digest());
         return new Digest128(d.getLong(), d.getLong());
@@ -226,28 +237,16 @@ public final class ChunkNbtInspector {
 
     // ------------------------------------------------------------------ helpers
 
-    private static void hashSortedList(MessageDigest md, ListTag list, boolean stripUuid) {
+    private static void hashSortedList(MessageDigest md, ListTag list) {
         List<String> items = new ArrayList<>(list.size());
         for (int i = 0; i < list.size(); i++) {
-            CompoundTag c = list.getCompound(i).copy();
-            if (stripUuid) {
-                stripUuids(c);
-            }
-            items.add(canonical(c));
+            items.add(canonical(list.getCompound(i)));
         }
         items.sort(null);
         md.update(intBytes(items.size()));
         for (String s : items) {
             md.update(s.getBytes(StandardCharsets.UTF_8));
             md.update((byte) '\n');
-        }
-    }
-
-    private static void stripUuids(CompoundTag c) {
-        c.remove("UUID");
-        ListTag passengers = c.getList("Passengers", Tag.TAG_COMPOUND);
-        for (int i = 0; i < passengers.size(); i++) {
-            stripUuids(passengers.getCompound(i));
         }
     }
 

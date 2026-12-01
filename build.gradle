@@ -30,21 +30,22 @@ minecraft {
         register('client') {
         }
 
-        // The authoritative server
+        // The authoritative server. With -PdcmWorker it runs as a stand-alone generation worker
+        // instead (spec §3.3), in run-worker/ (FG7 derives the launch type from the run name, so the
+        // worker reuses the server run). Attach with `/dcm debug worker attach 25599 devtoken`, or set
+        // worker.externalAddress=127.0.0.1:25599 / worker.externalToken=devtoken on a client.
         register('server') {
             args '--nogui'
-        }
-
-        // Stand-alone generation worker, as the client mod would launch it (spec §3.3).
-        // Normally started by the client; this run is for developing the worker in isolation.
-        register('worker') {
-            workingDir = layout.projectDirectory.dir('run-worker')
-            systemProperty 'dcm.mode', 'worker'
-            // Fixed for development: attach with `/dcm debug worker attach 25599 devtoken`
-            // or set worker.externalAddress=127.0.0.1:25599 / worker.externalToken=devtoken on the client.
-            systemProperty 'dcm.port', '25599'
-            systemProperty 'dcm.token', 'devtoken'
-            args '--nogui'
+            // -PdcmSameWorkerCheck: cross-checked tasks may be computed twice by the same worker (determinism test)
+            if (providers.gradleProperty('dcmSameWorkerCheck').isPresent()) {
+                systemProperty 'dcm.debug.sameWorkerCheck', 'true'
+            }
+            if (providers.gradleProperty('dcmWorker').isPresent()) {
+                workingDir = layout.projectDirectory.dir('run-worker')
+                systemProperty 'dcm.mode', 'worker'
+                systemProperty 'dcm.port', '25599'
+                systemProperty 'dcm.token', 'devtoken'
+            }
         }
     }
 }

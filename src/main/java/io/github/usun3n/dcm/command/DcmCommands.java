@@ -44,6 +44,15 @@ public final class DcmCommands {
                 .then(Commands.literal("pregen")
                         .then(Commands.literal("start").executes(ctx -> pregen(ctx.getSource(), false)))
                         .then(Commands.literal("pause").executes(ctx -> pregen(ctx.getSource(), true)))
+                        .then(Commands.literal("reset").executes(ctx -> {
+                            DcmServer dcm = DcmServer.get();
+                            if (dcm == null) {
+                                return 0;
+                            }
+                            dcm.tasks().resetPregen();
+                            say(ctx.getSource(), "[DCM] " + dcm.tasks().pregenStatus());
+                            return 1;
+                        }))
                         .then(Commands.literal("status").executes(ctx -> pregenStatus(ctx.getSource()))))
                 .then(Commands.literal("debug").then(Commands.literal("worker").then(Commands.literal("attach")
                         .then(Commands.argument("port", IntegerArgumentType.integer(1, 65535))

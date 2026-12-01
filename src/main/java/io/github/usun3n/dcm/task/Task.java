@@ -44,6 +44,8 @@ public final class Task {
     double eta;
     /** Commit only when this many matching results arrived. */
     int requiredResults = 1;
+    /** Valid results received (a worker may contribute twice in the determinism test). */
+    int results;
     final Map<UUID, Map<Long, Digest128>> digests = new HashMap<>();
     @Nullable
     List<ChunkBatch.Entry> firstResult;

@@ -97,7 +97,8 @@ public final class WorkerRuntime {
             DcmMod.LOGGER.error("[DCM] worker started without -Ddcm.token; refusing IPC connections");
         }
         try {
-            listener = new ServerSocket(Integer.getInteger("dcm.port", 0), 1, InetAddress.getLoopbackAddress());
+            // Explicit IPv4: Forge prefers IPv6, where getLoopbackAddress() is ::1 and 127.0.0.1 is refused.
+            listener = new ServerSocket(Integer.getInteger("dcm.port", 0), 1, InetAddress.getByName("127.0.0.1"));
         } catch (IOException e) {
             DcmMod.LOGGER.error("[DCM] worker could not listen", e);
             server.halt(false);

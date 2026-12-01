@@ -31,12 +31,29 @@ public final class LocalWorkerLink implements WorkerLink {
 
     public static LocalWorkerLink attach(DcmServer dcm, String host, int port, String token) throws IOException {
         LocalWorkerLink link = new LocalWorkerLink(dcm, "harness@" + port);
+        // Registered on the server thread before READY can arrive (READY is handled via server.execute).
         dcm.tasks().addWorker(link);
-        link.client = WorkerClient.connect(host, port, token, new WorkerClient.Listener() {
+        try {
+            link.client = connectClient(dcm, link, host, port, token);
+        } catch (IOException e) {
+            dcm.tasks().removeWorker(link.id);
+            throw e;
+        }
+        return link;
+    }
+
+    private static WorkerClient connectClient(DcmServer dcm, LocalWorkerLink link, String host, int port, String token)
+            throws IOException {
+        return WorkerClient.connect(host, port, token, new WorkerClient.Listener() {
             @Override
             public void onReady(Map<String, String> fingerprint) {
                 dcm.server().execute(() -> {
-                    List<String> diff = Fingerprint.mismatches(dcm.fingerprint(), fingerprint, dcm.relevantMods());
+                    // A harness worker is started by hand, not from the worldgen bundle: compare everything else.
+                    Map<String, String> server = new java.util.TreeMap<>(dcm.fingerprint());
+                    Map<String, String> worker = new java.util.TreeMap<>(fingerprint);
+                    server.remove("bundle");
+                    worker.remove("bundle");
+                    List<String> diff = Fingerprint.mismatches(server, worker, dcm.relevantMods());
                     dcm.tasks().setVerdict(link.id, diff.isEmpty(), diff.isEmpty() ? "match" : "mismatch " + diff);
                     DcmMod.LOGGER.info("[DCM] harness worker {} fingerprint: {}", link.name, diff.isEmpty() ? "match" : diff);
                 });
@@ -70,7 +87,6 @@ public final class LocalWorkerLink implements WorkerLink {
                 dcm.server().execute(() -> dcm.tasks().removeWorker(link.id));
             }
         });
-        return link;
     }
 
     @Override

@@ -45,7 +45,7 @@ import net.minecraft.world.level.chunk.storage.ChunkSerializer;
  */
 public final class GenerationEngine {
     static final TicketType<ChunkPos> WORKER_TICKET = TicketType.create("dcm_worker", Comparator.comparingLong(ChunkPos::toLong));
-    private static final int MAX_WAIT_TICKS = 400;
+    private static final int MAX_WAIT_TICKS = 1200;
 
     private final MinecraftServer server;
     private final ConcurrentLinkedQueue<IpcProtocol.Task> incoming = new ConcurrentLinkedQueue<>();
@@ -173,19 +173,30 @@ public final class GenerationEngine {
         ChunkMapAccessor acc = (ChunkMapAccessor) chunkMap;
         switch (j.stage) {
             case PREPARE -> {
-                for (long pos : j.task.outputs()) {
-                    if (acc.dcm$getVisibleChunkIfPresent(pos) != null || acc.dcm$getUpdatingChunkIfPresent(pos) != null
-                            || acc.dcm$pendingUnloads().containsKey(pos)) {
-                        if (++j.waitTicks > MAX_WAIT_TICKS) {
-                            fail(j.task, "output chunks stayed loaded in the worker");
-                            return true;
+                long[] halo = halo(j);
+                for (long[] set : new long[][] {j.task.outputs(), halo}) {
+                    for (long pos : set) {
+                        if (acc.dcm$getVisibleChunkIfPresent(pos) != null || acc.dcm$getUpdatingChunkIfPresent(pos) != null
+                                || acc.dcm$pendingUnloads().containsKey(pos)) {
+                            if (++j.waitTicks > MAX_WAIT_TICKS) {
+                                fail(j.task, "chunks stayed loaded in the worker");
+                                return true;
+                            }
+                            return false;
                         }
-                        return false;
                     }
                 }
                 for (long pos : j.task.outputs()) {
                     ChunkPos cp = new ChunkPos(pos);
                     chunkMap.write(cp, j.inputs.get(pos)); // null deletes: regenerate from scratch
+                    acc.dcm$markPositionReplaceable(cp);
+                }
+                // Decorations read a little beyond the chunks they may write. Reset the ring just outside the
+                // outputs to "never generated" so it is regenerated to its minimal status: the result then no
+                // longer depends on what this worker happened to generate there earlier (spec §6A.2, §6A.5).
+                for (long pos : halo) {
+                    ChunkPos cp = new ChunkPos(pos);
+                    chunkMap.write(cp, null);
                     acc.dcm$markPositionReplaceable(cp);
                 }
                 j.stage = Stage.GENERATE;
@@ -242,6 +253,39 @@ public final class GenerationEngine {
             }
         }
         return true;
+    }
+
+    /**
+     * How far around the outputs the worker resets its own world before a pregen task. Decorations read
+     * beyond what they write, and structure pieces keep placement state in their start chunk (e.g. a
+     * mineshaft's "spawner placed" flag), which can be up to 8 chunks away (the structure reference range).
+     */
+    static final int HALO = Integer.getInteger("dcm.haloRadius", 8);
+
+    /** Pregen only: chunks within {@link #HALO} of the output range but not in it. */
+    private static long[] halo(Job j) {
+        if (j.task.decorateOrder().length == 0) {
+            return new long[0];
+        }
+        int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+        Set<Long> outputs = new HashSet<>();
+        for (long pos : j.task.outputs()) {
+            outputs.add(pos);
+            minX = Math.min(minX, ChunkPos.getX(pos));
+            maxX = Math.max(maxX, ChunkPos.getX(pos));
+            minZ = Math.min(minZ, ChunkPos.getZ(pos));
+            maxZ = Math.max(maxZ, ChunkPos.getZ(pos));
+        }
+        List<Long> out = new ArrayList<>();
+        for (int x = minX - HALO; x <= maxX + HALO; x++) {
+            for (int z = minZ - HALO; z <= maxZ + HALO; z++) {
+                long pos = ChunkPos.asLong(x, z);
+                if (!outputs.contains(pos)) {
+                    out.add(pos);
+                }
+            }
+        }
+        return out.stream().mapToLong(Long::longValue).toArray();
     }
 
     private void request(Job j, long pos) {

@@ -5,6 +5,7 @@
   "compatibilityLevel": "JAVA_17",
   "refmap": "dcm.refmap.json",
   "mixins": [
+    "BeehiveDecoratorMixin",
     "ChunkMapAccessor",
     "ChunkMapTrackingMixin",
     "ChunkMapViewDistanceMixin",

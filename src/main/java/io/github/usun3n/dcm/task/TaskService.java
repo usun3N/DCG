@@ -60,6 +60,12 @@ public final class TaskService {
     private static final int MAX_READY_B1 = 64;
     private static final int MAX_PREPARING_PREGEN = 2;
 
+    /**
+     * Debug (-Ddcm.debug.sameWorkerCheck=true): let the same worker compute a cross-checked task twice.
+     * Tests determinism with a single worker; normally a second opinion must come from another worker.
+     */
+    static final boolean SAME_WORKER_CHECK = Boolean.getBoolean("dcm.debug.sameWorkerCheck");
+
     public static final String STATUS_CARVERS = ChunkStatus.CARVERS.toString();
     public static final String STATUS_FEATURES = ChunkStatus.FEATURES.toString();
 
@@ -85,6 +91,7 @@ public final class TaskService {
     private SpiralCursor spiral;
     private final ArrayDeque<long[]> pregenRetry = new ArrayDeque<>();
     private boolean pregenFinished;
+    private String spiralArea = "";
 
     // stats
     long injected;
@@ -374,15 +381,33 @@ public final class TaskService {
         }
         ready.sort(Comparator.comparingDouble(t -> t.eta));
         for (Task t : ready) {
-            while (t.assignments.size() < t.requiredResults) {
+            while (t.assignments.size() + t.results < t.requiredResults) {
                 WorkerInfo w = pickWorker(t, false);
                 if (w == null) {
-                    if (t.requiredResults > 1 && !t.assignments.isEmpty()) {
-                        t.requiredResults = 1; // no second worker available: skip verification
-                    }
+                    settleWithoutSecondOpinion(t);
                     break;
                 }
                 assign(t, w, now, DcmServerConfig.B1_LEASE_MS.get());
+            }
+        }
+    }
+
+    /**
+     * No other worker can give a second opinion: verify with what we have. If a result is already in,
+     * commit it now (spec §5.4 / §6A.5 degrade to unverified with a single worker).
+     */
+    private void settleWithoutSecondOpinion(Task t) {
+        if (t.requiredResults <= 1 || (t.assignments.isEmpty() && t.digests.isEmpty())) {
+            return;
+        }
+        if (SAME_WORKER_CHECK || hasOtherUsableWorker(t)) {
+            return; // someone else can do it once free: wait
+        }
+        t.requiredResults = 1;
+        if (t.firstResult != null && t.state != Task.State.COMMITTING && t.state != Task.State.DONE) {
+            ServerLevel level = server.getLevel(t.dimension);
+            if (level != null) {
+                commit(level, t);
             }
         }
     }
@@ -408,7 +433,8 @@ public final class TaskService {
         WorkerInfo best = null;
         double bestLoad = Double.MAX_VALUE;
         for (WorkerInfo w : workers.values()) {
-            if (!usable(w) || t.assignedTo(w.link.id())) {
+            if (!usable(w) || t.assignedTo(w.link.id())
+                    || (t.digests.containsKey(w.link.id()) && !SAME_WORKER_CHECK)) {
                 continue;
             }
             if (idleOnly) {
@@ -428,6 +454,16 @@ public final class TaskService {
             }
         }
         return best;
+    }
+
+    /** A usable worker that neither holds nor already returned this task (it may be busy right now). */
+    private boolean hasOtherUsableWorker(Task t) {
+        for (WorkerInfo w : workers.values()) {
+            if (usable(w) && !t.assignedTo(w.link.id()) && !t.digests.containsKey(w.link.id())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasUrgent(WorkerInfo w) {
@@ -477,9 +513,11 @@ public final class TaskService {
             if (t.urgent) {
                 continue;
             }
-            while (t.state == Task.State.READY || (t.state == Task.State.ASSIGNED && t.assignments.size() < t.requiredResults)) {
+            while (t.state == Task.State.READY
+                    || (t.state == Task.State.ASSIGNED && t.assignments.size() + t.results < t.requiredResults)) {
                 WorkerInfo w = pickWorker(t, true);
                 if (w == null) {
+                    settleWithoutSecondOpinion(t);
                     break;
                 }
                 assign(t, w, now, DcmServerConfig.PREGEN_LEASE_MS.get());
@@ -507,6 +545,14 @@ public final class TaskService {
                 return pregenRetry.pollFirst();
             }
             pregenRetry.addLast(pregenRetry.pollFirst());
+        }
+        String area = pregenArea();
+        if (!area.equals(spiralArea)) {
+            // The pregen area changed: start the spiral over (done tiles are skipped quickly).
+            spiral = new SpiralCursor();
+            spiralArea = area;
+            pregenFinished = false;
+            pregenRetry.clear();
         }
         if (pregenFinished) {
             return null;
@@ -653,6 +699,20 @@ public final class TaskService {
         pregenRetry.addLast(new long[] {0, tx, tz});
     }
 
+    private String pregenArea() {
+        return DcmServerConfig.PREGEN_CENTER.get().trim() + "|" + DcmServerConfig.PREGEN_RADIUS.get() + "|"
+                + DcmServerConfig.PREGEN_TILE_SIZE.get() + "|" + String.join(",", DcmServerConfig.PREGEN_DIMENSIONS.get());
+    }
+
+    /** Restart the spiral from the centre (tiles already done are skipped). */
+    public void resetPregen() {
+        spiral = new SpiralCursor();
+        spiralArea = pregenArea();
+        pregenFinished = false;
+        pregenRetry.clear();
+        saveState();
+    }
+
     private List<ResourceKey<Level>> pregenDims() {
         List<ResourceKey<Level>> out = new ArrayList<>();
         for (String s : DcmServerConfig.PREGEN_DIMENSIONS.get()) {
@@ -732,8 +792,9 @@ public final class TaskService {
                 mismatches++;
                 DcmMod.LOGGER.warn("[DCM] result mismatch for task {} between {} and {}: {}", t.id, other.getKey(), workerId,
                         diffPositions(other.getValue(), digests));
+                dumpMismatch(t, other.getValue(), digests, entries);
                 WorkerInfo ow = workers.get(other.getKey());
-                if (ow != null) {
+                if (ow != null && ow != w) {
                     violation(ow, "result mismatch on task " + t.id);
                 }
                 violation(w, "result mismatch on task " + t.id);
@@ -747,6 +808,7 @@ public final class TaskService {
             }
         }
         t.digests.put(workerId, digests);
+        t.results++;
         if (t.state == Task.State.DONE || t.state == Task.State.COMMITTING) {
             return; // late duplicate, matched
         }
@@ -754,7 +816,7 @@ public final class TaskService {
             t.firstResult = entries;
             t.firstResultWorker = workerId;
         }
-        if (t.digests.size() < t.requiredResults) {
+        if (t.results < t.requiredResults) {
             if (t.assignments.isEmpty()) {
                 t.state = Task.State.READY; // need another worker
             }
@@ -840,6 +902,36 @@ public final class TaskService {
                 }
             }
         });
+    }
+
+    /**
+     * Spec §9.3: keep both versions of each differing chunk in {@code world/dcm/mismatch/} so the cause
+     * (a fingerprint gap or non-determinism) can be found.
+     */
+    private void dumpMismatch(Task t, Map<Long, Digest128> a, Map<Long, Digest128> b, List<ChunkBatch.Entry> second) {
+        if (t.firstResult == null) {
+            return;
+        }
+        Path dir = stateFile.getParent().resolve("mismatch");
+        try {
+            Files.createDirectories(dir);
+            Map<Long, CompoundTag> first = new HashMap<>();
+            for (ChunkBatch.Entry e : t.firstResult) {
+                first.put(e.pos(), e.data());
+            }
+            for (ChunkBatch.Entry e : second) {
+                if (a.get(e.pos()) != null && !a.get(e.pos()).equals(b.get(e.pos()))) {
+                    ChunkPos cp = new ChunkPos(e.pos());
+                    String base = t.id + "_" + cp.x + "_" + cp.z;
+                    if (first.get(e.pos()) != null) {
+                        net.minecraft.nbt.NbtIo.writeCompressed(first.get(e.pos()), dir.resolve(base + "_a.nbt").toFile());
+                    }
+                    net.minecraft.nbt.NbtIo.writeCompressed(e.data(), dir.resolve(base + "_b.nbt").toFile());
+                }
+            }
+        } catch (IOException ex) {
+            DcmMod.LOGGER.warn("[DCM] could not dump mismatch", ex);
+        }
     }
 
     private static String diffPositions(Map<Long, Digest128> a, Map<Long, Digest128> b) {
@@ -1039,6 +1131,7 @@ public final class TaskService {
         savedLease = nextLease;
         long spiralIndex = Long.parseLong(p.getProperty("pregenSpiral", "0"));
         spiral = spiralIndex > 0 ? SpiralCursor.at(spiralIndex) : new SpiralCursor();
+        spiralArea = p.getProperty("pregenArea", "");
         pregenPaused = Boolean.parseBoolean(p.getProperty("pregenPaused", "false"));
     }
 
@@ -1048,6 +1141,7 @@ public final class TaskService {
         // Resume a little before the cursor: tiles in flight at shutdown are revisited (and skipped if done).
         p.setProperty("pregenSpiral", Long.toString(spiral == null ? 0 : Math.max(0, spiral.index() - 16)));
         p.setProperty("pregenPaused", Boolean.toString(pregenPaused));
+        p.setProperty("pregenArea", spiralArea);
         try {
             Files.createDirectories(stateFile.getParent());
             Path tmp = stateFile.resolveSibling("tasks.properties.tmp");

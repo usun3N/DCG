@@ -21,7 +21,8 @@ confirmed and where the implementation deviates from the main text — read it b
 ./gradlew test           # JUnit 5
 ./gradlew runServer      # dev server in run/ (RCON 25575, password dcmdev — see run/server.properties)
 ./gradlew runClient      # dev client in run/
-./gradlew runWorker      # worker mode in run-worker/ (IPC 127.0.0.1:25599, token devtoken)
+./gradlew runServer -PdcmWorker            # worker mode in run-worker/ (IPC 127.0.0.1:25599, token devtoken)
+./gradlew runServer -PdcmSameWorkerCheck   # server; cross-checked tasks may repeat on one worker (determinism test)
 python tools/rcon.py "dcm stats"
 python tools/compare_worlds.py <worldA> <worldB> --from X Z --to X Z
 ```
@@ -68,9 +69,13 @@ WORKER (`-Ddcm.mode=worker`, a headless Forge server launched by the client).
 1. User creates `run/eula.txt` and `run-worker/eula.txt`.
 2. Both `server.properties` use `level-seed=20261201`. For a quick test set in
    `run/world/serverconfig/dcm-server.toml`: `pregen.radius = 256`.
-3. `./gradlew runWorker` then `./gradlew runServer` (two terminals), then
+3. `./gradlew runServer -PdcmWorker` then `./gradlew runServer` (two Gradle runs in parallel work), then
    `python tools/rcon.py "dcm debug worker attach 25599 devtoken" "dcm worker list" "dcm stats"`.
 4. Pregen tiles are injected; `forceload add -256 -256 255 255` makes the server finish them.
 5. Generate the same area in a reference world with DCM disabled (another `level-name` whose
    `serverconfig/dcm-server.toml` has `b1.enabled=false`, `cache.enabled=false`) and compare with
-   `tools/compare_worlds.py`. Differences are expected only where decorations overlap in a different order.
+   `tools/compare_worlds.py`. Vanilla itself differs by ~200 blocks per chunk between two generations
+   (decoration order), so compare against two reference worlds, not against zero. Results: spec C.5.
+6. Mismatching chunks of cross-checked tasks are dumped to `world/dcm/mismatch/` (both versions, compressed NBT).
+
+Pregen centre must be away from spawn: the spawn area is always loaded, and loaded chunks cannot be locked.
