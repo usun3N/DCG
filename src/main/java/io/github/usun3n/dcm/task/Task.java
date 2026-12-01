@@ -4,8 +4,10 @@ import io.github.usun3n.dcm.cache.Digest128;
 import io.github.usun3n.dcm.schedule.ChunkRect;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
@@ -37,6 +39,8 @@ public final class Task {
     String targetStatus;
     /** pos → server tag at issue time (null value = absent). */
     final Map<Long, CompoundTag> inputs = new HashMap<>();
+    /** B1 chunks claimed by a ChunkHolder before commit; skipped during partial injection. */
+    final Set<Long> revokedChunks = new HashSet<>();
     byte[] inputBatch;
     State state = State.PREPARING;
     final List<Assignment> assignments = new ArrayList<>();

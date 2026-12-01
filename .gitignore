@@ -28,6 +28,7 @@ run-worker
 run-client
 run-data
 repo
+test-server
 
 # claude
 .claude/settings.local.json

@@ -296,9 +296,10 @@ public final class BlobStreamer {
             if (s.tickets.containsKey(pos) || s.tickets.size() >= MAX_TICKETS_PER_SESSION) {
                 continue;
             }
-            // A worker is generating it (B1/P): loading it now would revoke that lease. Wait for injection.
+            // A worker is generating nearby (B1/P): adding a FULL ticket pulls neighbor ChunkHolders
+            // up to the vanilla dependency radius (8 chunks) and would revoke that lease. Wait for injection.
             io.github.usun3n.dcm.server.DcmServer dcm = io.github.usun3n.dcm.server.DcmServer.get();
-            if (dcm != null && dcm.tasks().isLocked(dim, pos)) {
+            if (dcm != null && dcm.tasks().isLockedNear(dim, x, z, 8)) {
                 continue;
             }
             ChunkPos cp = new ChunkPos(x, z);

@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import net.minecraft.nbt.CompoundTag;
@@ -43,9 +44,11 @@ public final class Injector {
     /**
      * @param expectedInputs pos → server tag at issue time (null = absent)
      * @param results        pos → tag to write
+     * @param allowPartial   if true (B1), chunks that gained a ChunkHolder or changed on disk are
+     *                       skipped while the remaining independent chunks are still injected
      */
     public void commit(ServerLevel level, Map<Long, CompoundTag> expectedInputs, Map<Long, CompoundTag> results,
-                       BooleanSupplier stillValid, Consumer<Outcome> done) {
+                       BooleanSupplier stillValid, boolean allowPartial, BiConsumer<Outcome, List<Long>> done) {
         ChunkMap chunkMap = level.getChunkSource().chunkMap;
         List<Long> positions = new ArrayList<>(results.keySet());
         List<CompletableFuture<Optional<CompoundTag>>> reads = new ArrayList<>(positions.size());
@@ -55,39 +58,58 @@ public final class Injector {
         CompletableFuture.allOf(reads.toArray(new CompletableFuture[0])).whenComplete((v, err) -> server.execute(() -> {
             if (err != null) {
                 DcmMod.LOGGER.warn("[DCM] injection pre-read failed", err);
-                done.accept(Outcome.ERROR);
+                done.accept(Outcome.ERROR, List.of());
                 return;
             }
             if (!stillValid.getAsBoolean()) {
-                done.accept(Outcome.LEASE_INVALID);
+                done.accept(Outcome.LEASE_INVALID, List.of());
                 return;
             }
             ChunkMapAccessor acc = (ChunkMapAccessor) chunkMap;
+            List<Long> toWrite = new ArrayList<>(positions.size());
+            Outcome firstSkip = null;
             for (int i = 0; i < positions.size(); i++) {
                 long pos = positions.get(i);
                 if (acc.dcm$getVisibleChunkIfPresent(pos) != null || acc.dcm$getUpdatingChunkIfPresent(pos) != null
                         || acc.dcm$pendingUnloads().containsKey(pos)) {
-                    done.accept(Outcome.CHUNK_LOADED);
-                    return;
+                    if (!allowPartial) {
+                        done.accept(Outcome.CHUNK_LOADED, List.of());
+                        return;
+                    }
+                    if (firstSkip == null) {
+                        firstSkip = Outcome.CHUNK_LOADED;
+                    }
+                    continue;
                 }
                 CompoundTag onDisk = reads.get(i).join().orElse(null);
                 if (!Objects.equals(onDisk, expectedInputs.get(pos))) {
-                    done.accept(Outcome.DISK_CHANGED);
-                    return;
+                    if (!allowPartial) {
+                        done.accept(Outcome.DISK_CHANGED, List.of());
+                        return;
+                    }
+                    if (firstSkip == null) {
+                        firstSkip = Outcome.DISK_CHANGED;
+                    }
+                    continue;
                 }
+                toWrite.add(pos);
+            }
+            if (toWrite.isEmpty()) {
+                done.accept(firstSkip != null ? firstSkip : Outcome.CHUNK_LOADED, List.of());
+                return;
             }
             try {
-                for (long pos : positions) {
+                for (long pos : toWrite) {
                     ChunkPos cp = new ChunkPos(pos);
                     chunkMap.write(cp, results.get(pos));
                     acc.dcm$markPosition(cp, ChunkStatus.ChunkType.PROTOCHUNK);
                 }
             } catch (RuntimeException e) {
                 DcmMod.LOGGER.error("[DCM] injection write failed", e);
-                done.accept(Outcome.ERROR);
+                done.accept(Outcome.ERROR, List.of());
                 return;
             }
-            done.accept(Outcome.INJECTED);
+            done.accept(Outcome.INJECTED, toWrite);
         }));
     }
 

@@ -41,11 +41,11 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkStatus;
-import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -78,6 +78,7 @@ public final class TaskService {
     private final Map<UUID, WorkerInfo> workers = new ConcurrentHashMap<>();
     private final Map<Long, Task> tasks = new LinkedHashMap<>();
     private final Map<ResourceKey<Level>, Long2ObjectOpenHashMap<Task>> locks = new HashMap<>();
+    private final Map<UUID, B1Planner.Motion> playerMotions = new HashMap<>();
     private final Long2LongOpenHashMap tileBlacklist = new Long2LongOpenHashMap();
     private final Map<Long, Integer> tileExpirations = new HashMap<>();
 
@@ -238,6 +239,20 @@ public final class TaskService {
         return dimLocks != null && dimLocks.containsKey(pos);
     }
 
+    /**
+     * Whether any active task's lock rectangle lies within {@code radius} chunks of {@code (cx, cz)}.
+     * Used by the streamer so its FULL tickets do not pull neighbor ChunkHolders across active B1/P tiles.
+     */
+    public boolean isLockedNear(ResourceKey<Level> dim, int cx, int cz, int radius) {
+        for (Task t : tasks.values()) {
+            if (t.dimension == dim && t.state != Task.State.DONE && t.state != Task.State.ABANDONED
+                    && t.lock.expand(radius).contains(cx, cz)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private long freeUrgentCapacity() {
         int tile = DcmServerConfig.TILE_SIZE.get();
         long free = 0;
@@ -250,6 +265,16 @@ public final class TaskService {
     }
 
     private void planB1() {
+        long now = System.currentTimeMillis();
+        List<ServerPlayer> players = server.getPlayerList().getPlayers();
+        Set<UUID> online = new HashSet<>(players.size());
+        for (ServerPlayer p : players) {
+            online.add(p.getUUID());
+            playerMotions.computeIfAbsent(p.getUUID(), k -> new B1Planner.Motion())
+                    .update(p.level().dimension(), p.getX(), p.getZ(), now);
+        }
+        playerMotions.keySet().retainAll(online);
+
         long ready = tasks.values().stream().filter(t -> t.urgent && t.state == Task.State.READY).count();
         // Never create more tasks than workers can pick up soon: unassigned tasks hold locks.
         long limit = Math.min(MAX_READY_B1, freeUrgentCapacity() * 2);
@@ -263,17 +288,22 @@ public final class TaskService {
         int reach = stream + lookahead;
 
         Map<ResourceKey<Level>, Map<Long, Double>> tileEta = new HashMap<>();
-        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer p : players) {
             if (p.isSpectator()) {
                 continue;
             }
             ResourceKey<Level> dim = p.level().dimension();
-            Vec3 v = p.getDeltaMovement().scale(20.0); // blocks per second
-            double speed = Math.max(4.3, Math.sqrt(v.x * v.x + v.z * v.z));
+            B1Planner.Motion m = playerMotions.get(p.getUUID());
+            double vx = m != null ? m.vx() : 0.0;
+            double vz = m != null ? m.vz() : 0.0;
+            float yaw = p.getYRot() * Mth.DEG_TO_RAD;
+            double lookX = -Mth.sin(yaw);
+            double lookZ = Mth.cos(yaw);
+            int track = ((ChunkMapAccessor) p.serverLevel().getChunkSource().chunkMap).dcm$getViewDistance();
             Map<Long, Double> etas = tileEta.computeIfAbsent(dim, k -> new HashMap<>());
             for (int t = 0; t <= horizon; t += Math.max(1, horizon / 2)) {
-                double px = p.getX() + v.x * t;
-                double pz = p.getZ() + v.z * t;
+                double px = p.getX() + vx * t;
+                double pz = p.getZ() + vz * t;
                 int cx = BlockPos.containing(px, 0, pz).getX() >> 4;
                 int cz = BlockPos.containing(px, 0, pz).getZ() >> 4;
                 int tminX = Tiles.tileCoord(cx - reach, tile);
@@ -284,9 +314,9 @@ public final class TaskService {
                     for (int tz = tminZ; tz <= tmaxZ; tz++) {
                         double centerX = (tx * tile + tile / 2.0) * 16;
                         double centerZ = (tz * tile + tile / 2.0) * 16;
-                        double dist = Math.hypot(centerX - p.getX(), centerZ - p.getZ());
-                        double eta = Math.max(0, dist - stream * 16) / speed;
-                        etas.merge(ChunkPos.asLong(tx, tz), eta, Math::min);
+                        double score = B1Planner.tileScore(p.getX(), p.getZ(), vx, vz, lookX, lookZ,
+                                centerX, centerZ, track);
+                        etas.merge(ChunkPos.asLong(tx, tz), score, Math::min);
                     }
                 }
             }
@@ -881,16 +911,24 @@ public final class TaskService {
     }
 
     private void commit(ServerLevel level, Task t) {
-        t.state = Task.State.COMMITTING;
+        boolean allowPartial = t.kind == Task.KIND_B1;
         Map<Long, CompoundTag> results = new HashMap<>();
         for (ChunkBatch.Entry e : t.firstResult) {
-            results.put(e.pos(), e.data());
+            if (!allowPartial || !t.revokedChunks.contains(e.pos())) {
+                results.put(e.pos(), e.data());
+            }
         }
-        injector.commit(level, t.inputs, results, () -> t.state == Task.State.COMMITTING, outcome -> {
+        if (results.isEmpty()) {
+            revoked++;
+            abandon(t, true);
+            return;
+        }
+        t.state = Task.State.COMMITTING;
+        injector.commit(level, t.inputs, results, () -> t.state == Task.State.COMMITTING, allowPartial, (outcome, written) -> {
             if (outcome == Injector.Outcome.INJECTED) {
                 injected++;
-                injectedChunks += results.size();
-                for (long pos : results.keySet()) {
+                injectedChunks += written.size();
+                for (long pos : written) {
                     generated.markPresent(t.dimension, pos);
                 }
                 t.state = Task.State.DONE;
@@ -980,6 +1018,15 @@ public final class TaskService {
         Task t = dimLocks.get(pos);
         if (t == null || t.state == Task.State.DONE) {
             return;
+        }
+        if (t.kind == Task.KIND_B1) {
+            // B1 stops at CARVERS so chunks are independent: release only the claimed chunk and
+            // keep the rest of the tile alive unless every chunk has been claimed.
+            dimLocks.remove(pos, t);
+            t.revokedChunks.add(pos);
+            if (t.revokedChunks.size() < t.outputs.length) {
+                return;
+            }
         }
         revoked++;
         boolean wasPregen = !t.urgent;
