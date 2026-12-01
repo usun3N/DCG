@@ -59,7 +59,6 @@ public final class BlobStreamer {
     final AtomicLong manifestEntries = new AtomicLong();
     final AtomicLong blobsSent = new AtomicLong();
     final AtomicLong bytesSent = new AtomicLong();
-    final AtomicLong cacheHits = new AtomicLong();
 
     public BlobStreamer(MinecraftServer server, ServerBlobService blobs) {
         this.server = server;
@@ -132,14 +131,11 @@ public final class BlobStreamer {
         if (s == null || !s.dimension.location().equals(reply.dimension())) {
             return;
         }
-        int hits = 0;
         for (long pos : reply.missing()) {
             if (s.known.containsKey(pos)) {
                 s.requested.add(pos);
             }
         }
-        hits = Math.max(0, hits);
-        cacheHits.addAndGet(hits);
     }
 
     // ------------------------------------------------------------------ tick
@@ -298,6 +294,11 @@ public final class BlobStreamer {
                 continue;
             }
             if (s.tickets.containsKey(pos) || s.tickets.size() >= MAX_TICKETS_PER_SESSION) {
+                continue;
+            }
+            // A worker is generating it (B1/P): loading it now would revoke that lease. Wait for injection.
+            io.github.usun3n.dcm.server.DcmServer dcm = io.github.usun3n.dcm.server.DcmServer.get();
+            if (dcm != null && dcm.tasks().isLocked(dim, pos)) {
                 continue;
             }
             ChunkPos cp = new ChunkPos(x, z);

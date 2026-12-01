@@ -1,24 +1,37 @@
 # DistributeChunkGenerationMod (dcm)
 
 Forge 1.20.1 mod that offloads world loading and chunk generation from a small friends' server to its players' PCs.
-The design is in [docs/spec.md](docs/spec.md) (Rev.2, Japanese). Read the relevant section before changing a subsystem.
+The design is in [docs/spec.md](docs/spec.md) (Rev.2.1, Japanese). Appendix C records what the 1.20.1 code
+confirmed and where the implementation deviates from the main text — read it before changing a subsystem.
 
 ## Toolchain
 
 - Minecraft 1.20.1, Forge 47.4.x, Java 17 (toolchain), official (Mojang) mappings.
 - ForgeGradle 7 + `net.minecraftforge.renamer`; Gradle 9 wrapper (runs fine on JDK 21).
-- 1.20.1 runs on SRG names in production: every Mixin target goes through the refmap.
-  The deployable jar is `build/libs/dcm-<version>.jar` (from `renameJar`); `*-unobfuscated.jar` is dev-named and will not load in production.
+- 1.20.1 runs on SRG names in production: Mixin targets go through the refmap, `@Shadow` members and
+  all Minecraft calls are renamed by `renameJar`. The deployable jar is `build/libs/dcm-<version>.jar`;
+  `*-unobfuscated.jar` is dev-named and will not load in production.
+- Unit tests run on plain JUnit with Minecraft classes on the classpath but **no bootstrap**: anything that
+  touches registries (`Registries`, `BuiltInRegistries`) in a static initializer breaks tests.
 
 ## Commands
 
 ```
 ./gradlew build          # compile, test, renameJar
-./gradlew test           # pure-Java unit tests (JUnit 5)
-./gradlew runServer      # dev server in run/
+./gradlew test           # JUnit 5
+./gradlew runServer      # dev server in run/ (RCON 25575, password dcmdev — see run/server.properties)
 ./gradlew runClient      # dev client in run/
-./gradlew runWorker      # worker mode (-Ddcm.mode=worker) in run-worker/
+./gradlew runWorker      # worker mode in run-worker/ (IPC 127.0.0.1:25599, token devtoken)
+python tools/rcon.py "dcm stats"
+python tools/compare_worlds.py <worldA> <worldB> --from X Z --to X Z
 ```
+
+`run/eula.txt` and `run-worker/eula.txt` must be created by the user (Minecraft EULA); never write them.
+
+## Modes (one jar)
+
+`DcmMode`: SERVER (dedicated server), CLIENT (game client; integrated server does nothing DCM),
+WORKER (`-Ddcm.mode=worker`, a headless Forge server launched by the client).
 
 ## Layout
 
@@ -26,28 +39,38 @@ The design is in [docs/spec.md](docs/spec.md) (Rev.2, Japanese). Read the releva
 
 | package | spec | role |
 | --- | --- | --- |
-| (root) | §1.3 | `DcmMod` entry, `DcmMode` (SERVER / CLIENT / WORKER) |
-| `config` | §3.6 | ForgeConfigSpec: `serverconfig/dcm-server.toml`, `config/dcm-client.toml` |
-| `net` | §7 | SimpleChannel `dcm:main`; handshake is login-phase (no configuration phase in 1.20.1) |
-| `cache` | §4 | feature A: revisions, blob store, streaming, client DB |
-| `client` | §4.3 | ClientChunkCache radius mixin, blob apply, task relay |
-| `worker`, `worker.ipc` | §3.3 | separate-process worker: install, launch, IPC, generation side |
-| `inject` | §3.5 | the only path from worker results into the world |
-| `schedule` | §3.4, §5.2 | tiles, leases, locks, look-ahead scheduler |
-| `finalize` | §6B | per-tick finalization budget |
-| `fingerprint` | §3.1 | worldgen fingerprint |
-| `mixin` | — | all mixins; registered in `dcm.mixins.json` |
+| (root) | §1.3 | `DcmMod`, `DcmMode`, `DcmServerEvents` |
+| `server` | — | `DcmServer` (per-server services), bundle, upload reassembly, worker links (player / IPC harness) |
+| `config` | §3.6 | `serverconfig/dcm-server.toml`, `config/dcm-client.toml` |
+| `net` | §7 | `DcmMessages` (all packets), `DcmNetwork` (channel), `ServerNetHandler`, `ClientBridge` |
+| `cache` | §4 | `.dcb` blob files/store, save-time capture, `BlobStreamer`, view-distance clamp |
+| `client` | §4.4, §3.3 | `DcmClient`, `ClientCache`, `WorkerManager`, `WorkerInstaller`, consent screen |
+| `task` | §3.4, §5, §6A | `TaskService` (planning, leases, locks, results), `ChunkBatch`, `ChunkNbtInspector`, `GeneratedIndex` |
+| `inject` | §3.5 | `Injector`: the only path from worker results into the world |
+| `worker`, `worker.ipc` | §3.3 | `WorkerRuntime`, `GenerationEngine`, IPC framing/protocol/client |
+| `schedule` | §3.4 | tiles, 4-colour locks, spiral cursor |
+| `finalize` | §6B | `FinalizeGate` (wired), `FinalizeBudget`, `FinalizeQueue` (not wired, v2) |
+| `fingerprint` | §3.1 | per-component worldgen fingerprint |
+| `mixin` | — | all mixins, registered in `dcm.mixins.json` |
 
 ## Design rules (do not break)
 
-- Never wrap or replace `ChunkGenerator` / `NoiseBasedChunkGenerator`: it breaks the level.dat codec and `instanceof` checks in other mods.
+- Never wrap or replace `ChunkGenerator` / `NoiseBasedChunkGenerator` (level.dat codec, `instanceof` checks).
 - Never run a second `MinecraftServer` inside the client JVM; generation happens in the worker process.
-- Everything written to the world must be vanilla format; removing the mod must leave a loadable world.
-- Worker results enter the world only through `inject` and only under the §3.5 conditions.
-- Any failure falls back to vanilla behaviour.
-- B2 (decoration records) is frozen — see spec appendix B.
+- Everything written to the world is vanilla format; removing the mod must leave a loadable world.
+- Worker results enter the world only through `Injector`, only for chunks without a ChunkHolder whose on-disk
+  state still equals the task input, and only while the lease is valid.
+- The streamer must not load chunks locked by a task (it would revoke the lease).
+- Any failure falls back to vanilla behaviour. B2 is frozen (spec appendix B).
 
-## Mixins
+## Runtime verification without a game client (spec §10.2 harness)
 
-Add classes to `dcm.mixins.json` (`mixins` / `client` / `server`). Use `dcm$` prefixes for added members.
-`injectors.defaultRequire` is 1, so a missed target fails loudly at startup.
+1. User creates `run/eula.txt` and `run-worker/eula.txt`.
+2. Both `server.properties` use `level-seed=20261201`. For a quick test set in
+   `run/world/serverconfig/dcm-server.toml`: `pregen.radius = 256`.
+3. `./gradlew runWorker` then `./gradlew runServer` (two terminals), then
+   `python tools/rcon.py "dcm debug worker attach 25599 devtoken" "dcm worker list" "dcm stats"`.
+4. Pregen tiles are injected; `forceload add -256 -256 255 255` makes the server finish them.
+5. Generate the same area in a reference world with DCM disabled (another `level-name` whose
+   `serverconfig/dcm-server.toml` has `b1.enabled=false`, `cache.enabled=false`) and compare with
+   `tools/compare_worlds.py`. Differences are expected only where decorations overlap in a different order.

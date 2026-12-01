@@ -43,14 +43,16 @@ import net.minecraftforge.versions.forge.ForgeVersion;
  * separately from the modified values.
  */
 public final class Fingerprint {
-    /** Worldgen registries hashed element by element. */
-    static final Set<ResourceKey<? extends Registry<?>>> WORLDGEN = Set.of(
-            Registries.NOISE_SETTINGS, Registries.DENSITY_FUNCTION, Registries.NOISE, Registries.CONFIGURED_CARVER,
-            Registries.CONFIGURED_FEATURE, Registries.PLACED_FEATURE, Registries.STRUCTURE, Registries.STRUCTURE_SET,
-            Registries.TEMPLATE_POOL, Registries.PROCESSOR_LIST, Registries.BIOME,
-            Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST, Registries.DIMENSION_TYPE);
-
     private Fingerprint() {
+    }
+
+    /** Worldgen registries hashed element by element (created lazily: needs a bootstrapped game). */
+    static Set<ResourceKey<? extends Registry<?>>> worldgenRegistries() {
+        return Set.of(
+                Registries.NOISE_SETTINGS, Registries.DENSITY_FUNCTION, Registries.NOISE, Registries.CONFIGURED_CARVER,
+                Registries.CONFIGURED_FEATURE, Registries.PLACED_FEATURE, Registries.STRUCTURE, Registries.STRUCTURE_SET,
+                Registries.TEMPLATE_POOL, Registries.PROCESSOR_LIST, Registries.BIOME,
+                Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST, Registries.DIMENSION_TYPE);
     }
 
     /**
@@ -73,8 +75,9 @@ public final class Fingerprint {
             out.put("generator/" + level.dimension().location(), sha(encode(ChunkGenerator.CODEC, generator, ops)));
         }
 
+        Set<ResourceKey<? extends Registry<?>>> worldgen = worldgenRegistries();
         for (RegistryDataLoader.RegistryData<?> data : RegistryDataLoader.WORLDGEN_REGISTRIES) {
-            if (WORLDGEN.contains(data.key())) {
+            if (worldgen.contains(data.key())) {
                 out.put("registry/" + data.key().location(), hashRegistry(access, data, ops));
             }
         }

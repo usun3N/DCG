@@ -40,6 +40,10 @@ minecraft {
         register('worker') {
             workingDir = layout.projectDirectory.dir('run-worker')
             systemProperty 'dcm.mode', 'worker'
+            // Fixed for development: attach with `/dcm debug worker attach 25599 devtoken`
+            // or set worker.externalAddress=127.0.0.1:25599 / worker.externalToken=devtoken on the client.
+            systemProperty 'dcm.port', '25599'
+            systemProperty 'dcm.token', 'devtoken'
             args '--nogui'
         }
     }

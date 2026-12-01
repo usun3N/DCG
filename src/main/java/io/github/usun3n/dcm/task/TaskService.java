@@ -219,9 +219,28 @@ public final class TaskService {
 
     // ================================================================== B1 planning (§5.2)
 
+    /** Whether a task currently owns this chunk (the streamer then waits instead of generating it). */
+    public boolean isLocked(ResourceKey<Level> dim, long pos) {
+        Long2ObjectOpenHashMap<Task> dimLocks = locks.get(dim);
+        return dimLocks != null && dimLocks.containsKey(pos);
+    }
+
+    private long freeUrgentCapacity() {
+        int tile = DcmServerConfig.TILE_SIZE.get();
+        long free = 0;
+        for (WorkerInfo w : workers.values()) {
+            if (usable(w)) {
+                free += Math.max(0, capacity(w, tile * tile) - w.inflight.size());
+            }
+        }
+        return free;
+    }
+
     private void planB1() {
         long ready = tasks.values().stream().filter(t -> t.urgent && t.state == Task.State.READY).count();
-        if (ready >= MAX_READY_B1) {
+        // Never create more tasks than workers can pick up soon: unassigned tasks hold locks.
+        long limit = Math.min(MAX_READY_B1, freeUrgentCapacity() * 2);
+        if (ready >= limit) {
             return;
         }
         int tile = DcmServerConfig.TILE_SIZE.get();
@@ -268,7 +287,7 @@ public final class TaskService {
         }
         candidates.sort(Comparator.comparingDouble(o -> (Double) o[2]));
 
-        long budget = MAX_READY_B1 - ready;
+        long budget = limit - ready;
         for (Object[] c : candidates) {
             if (budget <= 0) {
                 break;

@@ -1,7 +1,7 @@
 # 分散チャンクMod 実装仕様書（Forge 1.20.1版）
 
-Rev.2 · 2026-12-01 · @usun3N
-（Rev.1: Fabric / MC 26.x 想定版からの改訂。変更点は付録Aにまとめる）
+Rev.2.1 · 2026-12-01 · @usun3N
+（Rev.1: Fabric / MC 26.x 想定版からの改訂。変更点は付録A、実装時に確定・変更した点は付録Cにまとめる）
 
 ## 1. 概要
 
@@ -12,7 +12,7 @@ Rev.2 · 2026-12-01 · @usun3N
 | ID | 名称 | 何をするか | 削る負荷 |
 | --- | --- | --- | --- |
 | A | チャンクキャッシュ | シミュ距離外のチャンクをサーバーでロードせず、保存時に作った送信用データ（Blob）から配信する。クライアントが同じリビジョンを持っていれば送信も省く | メモリ、ディスク読み込み、NBT解読、送信帯域 |
-| B1 | 前半分散生成（急ぎ） | プレイヤーの進行方向の未生成チャンクを、ワーカーが LIQUID_CARVERS まで生成し、サーバーへ「生成途中のチャンク」として注入する | 地形骨格（noise系）の生成CPU |
+| B1 | 前半分散生成（急ぎ） | プレイヤーの進行方向の未生成チャンクを、ワーカーが CARVERS まで生成し、サーバーへ「生成途中のチャンク」として注入する | 地形骨格（noise系）の生成CPU |
 | P | アイドル時の事前生成 | 手の空いたワーカーが設定半径内をタイル単位で FEATURES まで生成し、同じく注入する。急ぎが常に優先 | 探索時の生成CPU（装飾を含む） |
 | 6B | 最終化の予算制限 | FULL昇格などメインスレッド処理に1tickあたりの予算を設け、1人の高速探索が他人のtickを重くしないようにする | MSPTのスパイク |
 | B2 | 装飾分散（凍結） | Rev.1の書き込み記録方式。Pが装飾まで扱えるため凍結する（付録B） | — |
@@ -298,7 +298,7 @@ Forgeの `ForgeConfigSpec` で定義する。サーバー設定はワールド�
 
 ## 5. 機能B1: 前半分散生成（急ぎ）
 
-プレイヤーの進行方向の未生成チャンクを、ワーカーが LIQUID_CARVERS まで生成し、サーバーへ注入する（§3.5）。この範囲は決定的で、自チャンクにしか書き込まない。そのため重複実行・再計算による照合ができる。
+プレイヤーの進行方向の未生成チャンクを、ワーカーが CARVERS まで生成し、サーバーへ注入する（§3.5）。この範囲は決定的で、自チャンクにしか書き込まない。そのため重複実行・再計算による照合ができる。
 
 ### 5.1 生成済み判定
 
@@ -320,8 +320,8 @@ Forgeの `ForgeConfigSpec` で定義する。サーバー設定はワールド�
 
 ### 5.3 ワーカーの処理
 
-1. タイル内の各チャンクに一時チケットを付け、LIQUID_CARVERS まで生成する。周囲の構造物start（半径8チャンク）はワーカーが自前で計算する。ワーカーのワールド内に残るので、隣のタイルで再利用される。
-2. 各チャンクを `ChunkSerializer.write` で直列化する。ステータスは LIQUID_CARVERS のまま。光・エンティティなど、この段階で空の項目はそのまま。
+1. タイル内の各チャンクに一時チケットを付け、CARVERS まで生成する。周囲の構造物start（半径8チャンク）はワーカーが自前で計算する。ワーカーのワールド内に残るので、隣のタイルで再利用される。
+2. 各チャンクを `ChunkSerializer.write` で直列化する。ステータスは CARVERS のまま。光・エンティティなど、この段階で空の項目はそのまま。
 3. 正規化ダイジェスト（§9.2）を計算する。
 4. 結果を返す（タスクID、リース番号、チャンクごとのNBTとダイジェスト）。
 
@@ -329,7 +329,7 @@ Forgeの `ForgeConfigSpec` で定義する。サーバー設定はワールド�
 
 1. 形式検証（§9.1）。不合格なら破棄し、そのクライアントに違反を1回記録する。
 2. 注入する（§3.5）。条件を満たさなければ破棄する（違反にはしない）。
-3. 確率 `b1.verifyRate` で抜き打ち照合する。注入せずに保留し、サーバーのワーカースレッドで低優先度に同じチャンクを LIQUID_CARVERS まで計算し、ダイジェストを比べる。一致したら注入する。サーバー側の計算は、本番の ChunkMap に影響しない独立した経路で行う（§12で方法を確定。候補: ワーカーと同じコードを別の `ServerLevel` なしで呼ぶのではなく、サーバー起動時に作る照合用の一時ディメンション）。
+3. 確率 `b1.verifyRate` で抜き打ち照合する。注入せずに保留し、サーバーのワーカースレッドで低優先度に同じチャンクを CARVERS まで計算し、ダイジェストを比べる。一致したら注入する。サーバー側の計算は、本番の ChunkMap に影響しない独立した経路で行う（§12で方法を確定。候補: ワーカーと同じコードを別の `ServerLevel` なしで呼ぶのではなく、サーバー起動時に作る照合用の一時ディメンション）。
 
 ### 5.5 効果の範囲
 
@@ -351,7 +351,7 @@ Forgeの `ForgeConfigSpec` で定義する。サーバー設定はワールド�
 ワーカーは、タイル内部の各チャンクを**行優先の固定順で1つずつ** FEATURES まで進める。チャンクCの装飾にはCの周囲1チャンクがCARVERS以上である必要があるため、ワーカーのワールドは自然に次の状態になる。
 
 - タイル内部: FEATURES（装飾済み。隣の装飾のはみ出しも含む）
-- 周囲1列: LIQUID_CARVERS（内部からのはみ出しを含む。自分自身はまだ装飾されていない）
+- 周囲1列: CARVERS（内部からのはみ出しを含む。自分自身はまだ装飾されていない）
 
 これはどちらも「バニラの生成途中としてありうる状態」である。出力範囲の全チャンクをそのまま注入すれば、後でサーバーが周囲1列を装飾するとき、その書き込みは装飾済みの内部チャンクへバニラ通りにはみ出す（FEATURESのチャンクはLIGHT前なので書き込める）。継ぎ目を仕上げる特別な処理は要らない。
 
@@ -502,7 +502,7 @@ Forgeの `SimpleChannel`（`dcm:main`）で実装する。
 - サイズ: 展開前に宣言サイズを確認し、`maxUploadPerChunkKiB` を超えるものは展開せずに捨てる。クライアントごとの毎秒の受信量にも上限を設ける。
 - NBT: `NbtAccounter` で深さとバイト数を制限する。
 - 座標: 各チャンクNBTの `xPos`/`zPos` がタスクの出力範囲に入ること。
-- ステータス: B1は LIQUID_CARVERS、Pは内部が FEATURES・周囲1列が LIQUID_CARVERS 以上 FEATURES 未満であること。
+- ステータス: B1は CARVERS、Pは内部が FEATURES・周囲1列が CARVERS 以上 FEATURES 未満であること。
 - 構造: セクション数とY範囲がディメンションと一致すること。パレットの参照が範囲内で、ブロック状態とバイオームがレジストリに存在すること。
 - DataVersion がサーバーと一致すること。
 - エンティティ（Pの構造物生成で追加されうるもの）の種類が許可リストに入っていること。リストはワーカーでの実測から作る。
@@ -590,7 +590,7 @@ Forgeの `SimpleChannel`（`dcm:main`）で実装する。
 - [ ] **ワーカーのtick最小化**: tickを回したままチャンク生成だけを効率よく処理させる方法（gamerule・Mixin・`ServerChunkCache` へのチケット操作）
 - [ ] **固定順の装飾**: チャンクを1つずつFEATURESまで要求したとき、周囲がCARVERSより先に進まないこと
 - [ ] **BiomeModifier改変後の値の取り出し**: `ModifiableBiomeInfo` の改変後の値をフィンガープリントに含める方法。codecが改変前・改変後どちらを出すか
-- [ ] **B1の抜き打ち照合の計算経路**: 本番のChunkMapに影響させずにサーバーでLIQUID_CARVERSまで計算する方法
+- [ ] **B1の抜き打ち照合の計算経路**: 本番のChunkMapに影響させずにサーバーでCARVERSまで計算する方法
 - [ ] **クライアントの保持半径Mixin**: `ClientChunkCache` の保持範囲の拡張方法と、Embeddium・Sodium系との干渉
 - [ ] **Forgetパケット抑止の差し込み点**（§4.3）
 - [ ] 1.20.1のチャンクパケット（`ClientboundLevelChunkWithLightPacket`）を、ロードしていないチャンクのBlobからクライアントに反映する経路
@@ -626,3 +626,71 @@ Forgeの `SimpleChannel`（`dcm:main`）で実装する。
 - 急ぎのタスクで装飾まで扱うには、ロック範囲が広く（タイル＋周囲1）、プレイヤーの接近でリースが失効しやすい。費用対効果が低い。
 - 書き込み記録を「周囲を読まずに再生する」方式は、生成順の違いで境界の結果が変わりうる。
 - 再開する場合は、Pと同じ「途中状態の注入」方式で、急ぎタスクの目標ステータスを FEATURES に上げる形で検討する。
+
+## 付録C. 実装で確定・変更した点（Rev.2.1）
+
+1.20.1のコードを読んで確定した事実と、実装上の判断を記録する。上の本文と食い違う場合はこちらが優先する。
+
+### C.1 1.20.1のコードで確認した事実
+
+| 項目 | 内容 |
+| --- | --- |
+| ChunkStatus | `LIQUID_CARVERS` は存在しない。順序は … CARVERS → FEATURES → INITIALIZE_LIGHT → LIGHT → SPAWN → FULL。B1の目標は CARVERS |
+| 隣接ステータス | `STATUS_BY_RANGE = [FULL, INITIALIZE_LIGHT, CARVERS, BIOMES, STRUCTURE_STARTS…]`。FEATURES のチャンクの隣（距離1）は CARVERS、距離2は BIOMES、距離3〜は STRUCTURE_STARTS。装飾の書き込み半径は1（`new WorldGenRegion(..., 1)`）。§6A.2 の前提（周囲1列はCARVERSで止まる）はコードで成立 |
+| Biome/Structureのcodec | Forgeのパッチで、`Biome.DIRECT_CODEC` と Structure のcodecは**改変前**の値を書き出す。改変後の値はフィンガープリントで別項目（`biome_modified`, `structure_modified`）としてハッシュする |
+| 保存フック | `ChunkMap.save` はメインスレッドで動き、`ChunkDataEvent.Save` が `ChunkSerializer.write` 直後に出る。アンロード時も光データが残っている時点で呼ばれる。`ImposterProtoChunk` で包まれて届くことがある |
+| view-distance | `ChunkMap.setViewDistance` がコンストラクタと `PlayerList.setViewDistance` の両方から呼ばれる。サーバー設定のロード（`handleServerAboutToStart`）はレベル生成より前。クライアントへ通知する半径（`PlayerList.getViewDistance()`）は別管理 |
+| クライアント保持範囲 | `ClientChunkCache.calculateStorageRange(int)`（static）で決まる。クライアントの描画距離は `min(自分の設定, サーバーの view-distance)` |
+| Forgetパケット | `ChunkMap.updateChunkTracking` → `ServerPlayer.untrackChunk` から送られる |
+| チャンク処理の時間 | 最終化などのメインスレッド処理は、tickの合間に `MinecraftServer.pollTaskInternal` → `ServerChunkCache.pollTask` で実行される。バニラは次のtickの開始を最大50ms遅らせてまで処理を続ける（`delayedTasksMaxNextTickTime`） |
+| 1.20.1のクラスパス | LZ4・xxHashは無い。OSHI・JNA（jna-platform）はある |
+
+### C.2 仕様から変えた点
+
+| 項目 | 本文 | 実装 | 理由 |
+| --- | --- | --- | --- |
+| ハンドシェイク | ログインフェーズ | Mod の有無と `requireClientMod` は FML のチャンネル照合（ログイン時）で判定。`DcmHello` 以降はplayフェーズ（`PlayerLoggedInEvent` で送る） | ログインフェーズのカスタムメッセージは返信が必須で複雑。playフェーズで機能上の差はない |
+| シードの受け渡し | 照合成功後に `SeedGrant` | 生成束の `level.dat` に含めて、ワーカーを持つクライアントにだけ送る（`SeedGrant` は廃止） | ワーカーはワールド作成時にシードが必要で、照合はワーカー起動後にしかできない。§1.2 の信頼前提の範囲内 |
+| 生成束 | データパック＋設定 | `level.dat`（シード・ワールドプリセット・有効データパック）＋ `world/datapacks` ＋ `world/serverconfig` ＋ `worldgenConfigs` | ワーカーのワールドをサーバーと同一条件で作るため |
+| `CacheInvalidate` | 専用パケット | `ChunkManifest` に統合。リビジョンが上がったチャンクは次の配信パスで新しいリビジョンのマニフェストを送る | クライアントの処理が「マニフェストとDBの照合」1本になる |
+| 配信距離 | min(描画距離, `cache.streamDistance`) | さらに `server.properties` の `view-distance` で上限をかける | クライアントはそれ以上を描画しない。**運用上は `view-distance` を見せたい距離（例: 16〜24）、`simulation-distance` を負荷に合う値（例: 6）にする** |
+| 配信とB1の関係 | — | Blobのないチャンクを配信器が読み込む前に、B1/Pのロック中なら注入を待つ | 配信器がチケットを付けると ChunkHolder ができ、B1のリースが失効してしまうため |
+| B1タスクの発行数 | — | ワーカーの空き容量の2倍まで | 受け手のいないタスクのロックが配信を待たせないように |
+| B1の抜き打ち照合 | サーバーで再計算 | 別のワーカーにも配り、2つの結果が一致したら注入（`b1.verifyRate`）。ワーカーが1人なら照合なしで注入 | サーバーで本番のChunkMapに影響させずに再計算する経路がない（§12） |
+| Pの照合 | 一部を2人に配る | 同じ。2つの結果が一致した場合だけ注入する | — |
+| §6B の予算 | 最終化1件ごとに予算判定、優先順位と公平性 | 次のtickの開始時刻より前は自由に処理し、それを過ぎた分（バニラなら最大50ms続く延長）だけを予算で制限する（`FinalizeGate`）。処理順はバニラ（チケットレベル順）のまま | メールボックスの順序を入れ替えると、特定チャンクを同期待ちしている処理がデッドロックしうる。優先順位・公平性（`FinalizeQueue`）は実装済みだが未接続（v2） |
+| Blobの圧縮・ダイジェスト | LZ4・xxHash3-128 | Deflate（レベル1）・SHA-256先頭128bit。方式IDをファイルヘッダに持つ | 依存を増やさない。計測で問題が出たら差し替える |
+| Pの照合の対象 | — | 正規化ダイジェストに、ブロックエンティティ・予約tick・エンティティ（UUID除く）を含める | 装飾結果の比較に必要 |
+| `pregen.threads` | プレイ中は少なく、メニュー中・放置中は多く | ワーカーのスレッド数は起動時に固定（`max.bg.threads` = `worker.maxThreads`）。暇でない間はPを受けない | 生成スレッドプールは起動後に変えられない |
+| ワーカーの優先度 | 低優先度スレッド | プロセスごと下げる（Windows: `SetPriorityClass(BELOW_NORMAL)`、Linux: `renice 10`） | Linuxではスレッド優先度が効かない |
+| ワーカーのスポーン | — | ワーカーではスポーン周辺（441チャンク）を読み込まない（`prepareLevels` を省略） | 起動時間とメモリの削減 |
+| 開発用 | — | クライアント設定 `worker.externalAddress` / `worker.externalToken` で起動済みのワーカーに接続できる。サーバーは `/dcm debug worker attach <port> <token>` でクライアントなしにワーカーを直接使える（§10.2 のテストハーネス） | 開発環境ではdcmがjarでないため、ワーカーを自動起動できない |
+
+### C.3 管理コマンド（実装）
+
+- `/dcm stats` — MSPT、最悪tick、ヒープ、ロード中チャンク数、Blob・配信・タスク・事前生成・最終化予算の統計
+- `/dcm worker list | disable <player> | enable <player>`
+- `/dcm blob rebuild <半径>` — 実行者の周囲の既存チャンクのBlobを作る
+- `/dcm pregen start | pause | status`
+- `/dcm debug worker attach <port> <token>` — テストハーネス
+- クライアント: `/dcmc` — 配信距離、キャッシュのヒット数、ワーカーの状態
+
+### C.4 §12 の状況
+
+| 項目 | 状況 |
+| --- | --- |
+| 注入の安全性 | 実装は「ChunkHolder（表示中・更新中・アンロード待ち）が無い」「ディスク上の内容がタスク発行時と一致」をメインスレッドで確認してから `IOWorker` 経由で書く。**実機での確認は未実施（M0 PoC）** |
+| ChunkHolder作成の検知点 | `ChunkMap.updateChunkScheduling` の戻り値で、新しいHolderができたことを検知（実装済み） |
+| ワーカーの起動方式 | Forgeインストーラの `--installServer` を自動実行し、`win_args.txt` / `unix_args.txt` で起動する実装。**実機での起動時間・常駐メモリは未計測** |
+| ワーカーのtick最小化 | gamerule（昼夜・天候・スポーン・ランダムtick・延焼）を止め、スポーン周辺を読み込まない |
+| 固定順の装飾 | コード上は成立（C.1）。実機の照合は未実施 |
+| BiomeModifier | C.1 のとおり確定、実装済み |
+| B1の抜き打ち照合 | ワーカー同士の照合に変更（C.2） |
+| クライアントの保持半径 | `calculateStorageRange` のMixinで実装。Embeddium等との干渉は未確認 |
+| Forgetパケット抑止 | 実装済み |
+| ロードしていないチャンクのBlob反映 | `ClientboundLevelChunkWithLightPacket` をバイト列から復元し、`handleLevelChunkWithLight` に渡す（実装済み） |
+| Distant Horizons・Chunky との共存 | 未確認 |
+| LZ4・xxHash3 | 不採用（C.2） |
+| 構造物のエンティティ許可リスト | v1は「登録済みのエンティティ種で、プレイヤーでないもの」。実測による絞り込みは未実施 |
+| プロセス優先度 | 実装済み（C.2） |
+| 最終化の差し込み点 | `pollTaskInternal` に実装（C.2） |
