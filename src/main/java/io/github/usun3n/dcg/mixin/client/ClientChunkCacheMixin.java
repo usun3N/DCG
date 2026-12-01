@@ -13,7 +13,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  */
 @Mixin(ClientChunkCache.class)
 public abstract class ClientChunkCacheMixin {
-    @Inject(method = "calculateStorageRange", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "calculateStorageRange", at = @At("RETURN"), cancellable = true, require = 0)
     private static void dcg$widenStorage(int serverRadius, CallbackInfoReturnable<Integer> cir) {
         int required = ClientStreamState.requiredStorageRadius();
         if (required > cir.getReturnValueI()) {

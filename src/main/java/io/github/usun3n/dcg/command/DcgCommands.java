@@ -30,18 +30,20 @@ public final class DcgCommands {
 
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("dcg")
-                .requires(src -> src.hasPermission(2))
-                .then(Commands.literal("stats").executes(ctx -> stats(ctx.getSource())))
-                .then(Commands.literal("worker")
+                .then(Commands.literal("workers").executes(ctx -> workersSummary(ctx.getSource())))
+                .then(Commands.literal("stats").requires(src -> src.hasPermission(2))
+                        .executes(ctx -> stats(ctx.getSource())))
+                .then(Commands.literal("worker").requires(src -> src.hasPermission(2))
                         .then(Commands.literal("list").executes(ctx -> workerList(ctx.getSource())))
                         .then(Commands.literal("disable").then(Commands.argument("player", EntityArgument.player())
                                 .executes(ctx -> workerDisable(ctx, true))))
                         .then(Commands.literal("enable").then(Commands.argument("player", EntityArgument.player())
                                 .executes(ctx -> workerDisable(ctx, false)))))
-                .then(Commands.literal("blob").then(Commands.literal("rebuild")
-                        .then(Commands.argument("radius", IntegerArgumentType.integer(0, 64))
-                                .executes(ctx -> blobRebuild(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "radius"))))))
-                .then(Commands.literal("pregen")
+                .then(Commands.literal("blob").requires(src -> src.hasPermission(2))
+                        .then(Commands.literal("rebuild")
+                                .then(Commands.argument("radius", IntegerArgumentType.integer(0, 64))
+                                        .executes(ctx -> blobRebuild(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "radius"))))))
+                .then(Commands.literal("pregen").requires(src -> src.hasPermission(2))
                         .then(Commands.literal("start").executes(ctx -> pregen(ctx.getSource(), false)))
                         .then(Commands.literal("pause").executes(ctx -> pregen(ctx.getSource(), true)))
                         .then(Commands.literal("reset").executes(ctx -> {
@@ -54,10 +56,23 @@ public final class DcgCommands {
                             return 1;
                         }))
                         .then(Commands.literal("status").executes(ctx -> pregenStatus(ctx.getSource()))))
-                .then(Commands.literal("debug").then(Commands.literal("worker").then(Commands.literal("attach")
-                        .then(Commands.argument("port", IntegerArgumentType.integer(1, 65535))
-                                .then(Commands.argument("token", StringArgumentType.word())
-                                        .executes(DcgCommands::attach)))))));
+                .then(Commands.literal("debug").requires(src -> src.hasPermission(2))
+                        .then(Commands.literal("worker").then(Commands.literal("attach")
+                                .then(Commands.argument("port", IntegerArgumentType.integer(1, 65535))
+                                        .then(Commands.argument("token", StringArgumentType.word())
+                                                .executes(DcgCommands::attach)))))));
+    }
+
+    private static int workersSummary(CommandSourceStack src) {
+        DcgServer dcg = DcgServer.get();
+        if (dcg == null) {
+            return 0;
+        }
+        var lines = dcg.tasks().workerSummaryComponents();
+        for (Component c : lines) {
+            src.sendSuccess(() -> c, false);
+        }
+        return lines.size();
     }
 
     private static void say(CommandSourceStack src, String text) {

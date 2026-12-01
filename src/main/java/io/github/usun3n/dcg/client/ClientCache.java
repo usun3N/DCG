@@ -53,6 +53,7 @@ public final class ClientCache {
     private final Long2IntOpenHashMap vanillaEpoch = new Long2IntOpenHashMap();
     private final LongOpenHashSet loaded = new LongOpenHashSet();
     private boolean applyingBlob;
+    private volatile boolean broken;
     private int tick;
 
     long hits;
@@ -77,6 +78,9 @@ public final class ClientCache {
     // ------------------------------------------------------------------ messages (main thread)
 
     public void onManifest(DcgMessages.Manifest m) {
+        if (broken) {
+            return;
+        }
         ClientLevel level = mc.level;
         if (level == null || !level.dimension().location().equals(m.dimension())) {
             return;
@@ -119,6 +123,9 @@ public final class ClientCache {
     }
 
     public void onBlob(DcgMessages.Blob m) {
+        if (broken) {
+            return;
+        }
         ClientLevel level = mc.level;
         if (level == null || !level.dimension().location().equals(m.dimension())) {
             return;
@@ -162,8 +169,17 @@ public final class ClientCache {
         if (center == null || !ChunkMap.isChunkInRange(ChunkPos.getX(pos), ChunkPos.getZ(pos), center.x, center.z, streamDistance + 1)) {
             return false;
         }
+        if (broken) {
+            return false;
+        }
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.wrappedBuffer(payload));
-        ClientboundLevelChunkWithLightPacket packet = new ClientboundLevelChunkWithLightPacket(buf);
+        ClientboundLevelChunkWithLightPacket packet;
+        try {
+            packet = new ClientboundLevelChunkWithLightPacket(buf);
+        } catch (RuntimeException e) {
+            disableOnError("decode blob packet", e);
+            return false;
+        }
         if (packet.getX() != ChunkPos.getX(pos) || packet.getZ() != ChunkPos.getZ(pos)) {
             DcgMod.LOGGER.warn("[DCG] blob for {} contains chunk {},{}", new ChunkPos(pos), packet.getX(), packet.getZ());
             return false;
@@ -171,10 +187,22 @@ public final class ClientCache {
         applyingBlob = true;
         try {
             conn.handleLevelChunkWithLight(packet);
+        } catch (RuntimeException e) {
+            disableOnError("apply streamed chunk", e);
+            return false;
         } finally {
             applyingBlob = false;
         }
         return true;
+    }
+
+    private void disableOnError(String stage, RuntimeException e) {
+        if (broken) {
+            return;
+        }
+        broken = true;
+        ClientStreamState.reset();
+        DcgMod.LOGGER.error("[DCG] client blob cache failed during {} — disabling cache and falling back to vanilla", stage, e);
     }
 
     // ------------------------------------------------------------------ chunk events (main thread)
@@ -192,7 +220,7 @@ public final class ClientCache {
 
     /** Main thread, every client tick. */
     public void tick() {
-        if (++tick % 20 != 0 || mc.player == null || mc.getConnection() == null) {
+        if (broken || ++tick % 20 != 0 || mc.player == null || mc.getConnection() == null) {
             return;
         }
         ChunkPos c = mc.player.chunkPosition();
@@ -205,7 +233,12 @@ public final class ClientCache {
             }
         }
         for (long pos : drop) {
-            mc.getConnection().handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(ChunkPos.getX(pos), ChunkPos.getZ(pos)));
+            try {
+                mc.getConnection().handleForgetLevelChunk(new ClientboundForgetLevelChunkPacket(ChunkPos.getX(pos), ChunkPos.getZ(pos)));
+            } catch (RuntimeException e) {
+                disableOnError("unload streamed chunk", e);
+                return;
+            }
             vanillaEpoch.remove(pos);
         }
         if (tick % (20 * 300) == 0) {
@@ -221,6 +254,9 @@ public final class ClientCache {
     }
 
     public String statsLine() {
+        if (broken) {
+            return "cache: disabled (fallback after runtime error)";
+        }
         return String.format("cache: hits=%d fetched=%d stale=%d loaded=%d", hits, fetched, stale, loaded.size());
     }
 

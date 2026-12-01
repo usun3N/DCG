@@ -1190,6 +1190,56 @@ public final class TaskService {
         return out;
     }
 
+    /** Player-friendly summary of active workers, current task share, speed and compact session total. */
+    public List<Component> workerSummaryComponents() {
+        List<WorkerInfo> active = new ArrayList<>();
+        int totalThreads = 0;
+        int totalInflight = 0;
+        for (WorkerInfo w : workers.values()) {
+            if (w.accepted && !w.disabled && w.link.connected()) {
+                active.add(w);
+                if (w.status != null) {
+                    totalThreads += w.status.threads();
+                }
+                totalInflight += w.inflight.size();
+            }
+        }
+        if (active.isEmpty()) {
+            return List.of(Component.translatable("command.dcg.workers.empty"));
+        }
+        active.sort(Comparator.<WorkerInfo>comparingInt(w -> w.inflight.size())
+                .thenComparingLong(w -> w.completedChunks).reversed());
+        List<Component> out = new ArrayList<>(active.size() + 1);
+        out.add(Component.translatable("command.dcg.workers.header", active.size(), totalThreads, totalInflight));
+        int tileChunks = DcgServerConfig.TILE_SIZE.get() * DcgServerConfig.TILE_SIZE.get();
+        for (WorkerInfo w : active) {
+            int inflight = w.inflight.size();
+            int cap = capacity(w, tileChunks);
+            float rate = w.throughput() > 0.1f ? w.throughput() : (w.status == null ? 0f : w.status.benchB1());
+            String rateStr = String.format("%.1f", rate);
+            String doneStr = formatCount(w.completedChunks);
+            if (totalInflight > 0) {
+                int pct = Math.round(100f * inflight / totalInflight);
+                out.add(Component.translatable("command.dcg.workers.entry",
+                        w.link.name(), inflight, cap, pct, rateStr, doneStr));
+            } else {
+                out.add(Component.translatable("command.dcg.workers.entry_idle",
+                        w.link.name(), inflight, cap, rateStr, doneStr));
+            }
+        }
+        return out;
+    }
+
+    static String formatCount(long n) {
+        if (n >= 1_000_000L) {
+            return String.format("%.1fM", n / 1_000_000.0);
+        }
+        if (n >= 1_000L) {
+            return String.format("%.1fk", n / 1_000.0);
+        }
+        return Long.toString(n);
+    }
+
     private void loadState() {
         Properties p = new Properties();
         if (Files.exists(stateFile)) {

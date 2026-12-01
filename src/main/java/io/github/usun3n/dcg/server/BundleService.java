@@ -56,18 +56,23 @@ public final class BundleService {
             addTree(files, world.resolve("datapacks"), "datapacks/");
             addTree(files, world.resolve("serverconfig"), "serverconfig/");
             Path root = server.getServerDirectory().toPath().toAbsolutePath().normalize();
-            for (String glob : DcgServerConfig.WORLDGEN_CONFIGS.get()) {
-                FileSystem fs = FileSystems.getDefault();
-                PathMatcher m = fs.getPathMatcher("glob:" + glob);
-                try (Stream<Path> s = Files.walk(root.resolve("config"))) {
-                    s.filter(Files::isRegularFile).forEach(p -> {
-                        Path rel = root.relativize(p);
-                        if (m.matches(rel) || m.matches(Path.of(rel.toString().replace('\\', '/')))) {
-                            files.put("config-root/" + rel.toString().replace('\\', '/'), p);
-                        }
-                    });
-                } catch (IOException ignored) {
-                    // no config dir
+            List<? extends String> globs = DcgServerConfig.WORLDGEN_CONFIGS.get();
+            if (globs.isEmpty()) {
+                autoCollectConfigs(files, root);
+            } else {
+                for (String glob : globs) {
+                    FileSystem fs = FileSystems.getDefault();
+                    PathMatcher m = fs.getPathMatcher("glob:" + glob);
+                    try (Stream<Path> s = Files.walk(root.resolve("config"))) {
+                        s.filter(Files::isRegularFile).forEach(p -> {
+                            Path rel = root.relativize(p);
+                            if (m.matches(rel) || m.matches(Path.of(rel.toString().replace('\\', '/')))) {
+                                files.put("config-root/" + rel.toString().replace('\\', '/'), p);
+                            }
+                        });
+                    } catch (IOException ignored) {
+                        // no config dir
+                    }
                 }
             }
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -88,6 +93,75 @@ public final class BundleService {
             bundle = new byte[0];
             hash = new byte[0];
         }
+    }
+
+    private static final long AUTO_MAX_FILE_BYTES = 4L * 1024 * 1024;
+    private static final long AUTO_MAX_TOTAL_BYTES = 16L * 1024 * 1024;
+    private static final List<String> AUTO_CLIENT_ONLY_PREFIXES = List.of(
+            "config/fancymenu/", "config/drippyloadingscreen/", "config/xaero/",
+            "config/oculus/", "config/embeddium/", "config/jade/", "config/jei/",
+            "config/sounds/", "config/sound_physics_remastered/", "config/presencefootsteps/",
+            "config/ok_zoomer/", "config/crash_assistant/");
+    private static final List<String> AUTO_ALLOWED_EXTS = List.of(
+            ".toml", ".json", ".json5", ".cfg", ".properties", ".yaml", ".yml", ".snbt", ".mcmeta", ".js");
+
+    /**
+     * When {@code general.worldgenConfigs} is empty, automatically ship common server configs and
+     * KubeJS/Paxi worldgen data so dropping the jar into a modpack works without manual config lists.
+     */
+    private static void autoCollectConfigs(TreeMap<String, Path> files, Path root) {
+        long[] total = {0L};
+        for (String dirName : List.of("config", "kubejs/startup_scripts", "kubejs/server_scripts", "kubejs/data")) {
+            Path dir = root.resolve(dirName);
+            if (!Files.isDirectory(dir)) {
+                continue;
+            }
+            try (Stream<Path> s = Files.walk(dir)) {
+                List<Path> list = s.filter(Files::isRegularFile).sorted().toList();
+                for (Path p : list) {
+                    long sz = Files.size(p);
+                    String rel = root.relativize(p).toString().replace('\\', '/');
+                    if (!shouldAutoIncludeConfig(rel, sz)) {
+                        continue;
+                    }
+                    if (total[0] + sz > AUTO_MAX_TOTAL_BYTES) {
+                        continue;
+                    }
+                    files.put("config-root/" + rel, p);
+                    total[0] += sz;
+                }
+            } catch (IOException ignored) {
+                // skip unreadable dir
+            }
+        }
+    }
+
+    static boolean shouldAutoIncludeConfig(String relPath, long sizeBytes) {
+        if (sizeBytes <= 0 || sizeBytes > AUTO_MAX_FILE_BYTES) {
+            return false;
+        }
+        String lower = relPath.toLowerCase(java.util.Locale.ROOT);
+        for (String prefix : AUTO_CLIENT_ONLY_PREFIXES) {
+            if (lower.startsWith(prefix)) {
+                return false;
+            }
+        }
+        String fileName = lower.substring(lower.lastIndexOf('/') + 1);
+        if (fileName.contains("-client.") || fileName.contains("_client.")
+                || fileName.startsWith("dcg-") || fileName.endsWith(".bak")
+                || fileName.contains(".backup") || fileName.endsWith(".tmp") || fileName.endsWith(".log")) {
+            return false;
+        }
+        // Global datapacks (Paxi / OpenLoader / global_packs) may ship .zip packs inside config/
+        if (lower.endsWith(".zip") && (lower.contains("/paxi/") || lower.contains("/openloader/") || lower.contains("/global_packs/"))) {
+            return true;
+        }
+        for (String ext : AUTO_ALLOWED_EXTS) {
+            if (lower.endsWith(ext)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addTree(TreeMap<String, Path> files, Path dir, String prefix) throws IOException {

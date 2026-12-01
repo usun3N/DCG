@@ -3,5 +3,16 @@
   "screen.dcg.consent.body": "このサーバーは、プレイヤーのPCの空き能力を借りて地形生成を分担します。そのために、プレイ中このPCのバックグラウンドで専用のMinecraftサーバー（ワーカー）を動かします（初回のみForgeおよびMinecraftサーバー約100MBを自動ダウンロードし、設定された上限までのメモリを使用します）。\n\nMinecraftサーバーを実行するには、Minecraft エンドユーザー使用許諾契約書（EULA: %s）への同意が必要です。\n\nMinecraft EULA に同意してワーカーを実行しますか？この機能は config/dcg-client.toml（worker.enabled）からいつでも無効にできます。",
   "screen.dcg.consent.open_eula": "EULA を開く",
   "screen.dcg.consent.agree": "同意してワーカーを実行",
-  "screen.dcg.consent.decline": "今はしない"
+  "screen.dcg.consent.decline": "今はしない",
+  "message.dcg.worker.progress.bundle": "[DCG] [■□□□□] ワールド生成データを受信中...",
+  "message.dcg.worker.progress.installing": "[DCG] [■■□□□] ワーカーを初回導入中 (Forgeサーバー構築)...",
+  "message.dcg.worker.progress.starting": "[DCG] [■■■□□] ワーカーを起動・性能診断中...",
+  "message.dcg.worker.progress.connecting": "[DCG] [■■■■□] ワーカーに接続中...",
+  "message.dcg.worker.progress.verifying": "[DCG] [■■■■■] ワールド生成の整合性を確認中...",
+  "message.dcg.worker.ready": "[DCG] バックグラウンドワーカーが稼働開始しました！",
+  "message.dcg.worker.rejected": "[DCG] サーバーとワールド生成環境が異なるためワーカーを停止しました (%s)",
+  "command.dcg.workers.empty": "[DCG] 現在稼働中のワーカーはいません。",
+  "command.dcg.workers.header": "[DCG] 稼働ワーカー: %s人 (合計 %sスレッド / 進行中 %sタスク)",
+  "command.dcg.workers.entry": "  %s: 割当 %s/%s (%s%%) | %s ch/s | 今回 %s ch",
+  "command.dcg.workers.entry_idle": "  %s: 割当 %s/%s | %s ch/s | 今回 %s ch"
 }

@@ -235,11 +235,15 @@ public final class WorkerManager {
     void onVerdict(DcgMessages.FingerprintVerdict m) {
         if (m.accepted()) {
             set(State.ACCEPTED, "");
+            if (mc.player != null) {
+                mc.player.displayClientMessage(Component.empty(), true);
+                mc.player.displayClientMessage(Component.translatable("message.dcg.worker.ready"), false);
+            }
         } else {
             set(State.REJECTED, m.detail());
             if (mc.player != null) {
-                mc.player.displayClientMessage(Component.literal(
-                        "[DCG] your worldgen environment differs from the server (" + m.detail() + "); no generation tasks"), false);
+                mc.player.displayClientMessage(Component.empty(), true);
+                mc.player.displayClientMessage(Component.translatable("message.dcg.worker.rejected", m.detail()), false);
             }
         }
     }
@@ -362,7 +366,14 @@ public final class WorkerManager {
     }
 
     void tick() {
-        if (++tick % 40 != 0 || state != State.ACCEPTED) {
+        tick++;
+        if (tick % 10 == 0 && mc.player != null) {
+            Component bar = startupProgressMessage();
+            if (bar != null) {
+                mc.player.displayClientMessage(bar, true);
+            }
+        }
+        if (tick % 40 != 0 || state != State.ACCEPTED) {
             return;
         }
         int fps = mc.getFps();
@@ -388,6 +399,17 @@ public final class WorkerManager {
         IpcProtocol.Status w = workerStatus;
         DcgNetwork.sendToServer(new DcgMessages.WorkerStatus(accepting, idle, w.running(), w.queued(), w.chunksPerSec(),
                 fps, w.threads(), w.maxJobs(), w.benchB1(), w.benchPregen()));
+    }
+
+    private Component startupProgressMessage() {
+        return switch (state) {
+            case WAIT_BUNDLE -> Component.translatable("message.dcg.worker.progress.bundle");
+            case INSTALLING -> Component.translatable("message.dcg.worker.progress.installing");
+            case STARTING -> Component.translatable("message.dcg.worker.progress.starting");
+            case CONNECTING -> Component.translatable("message.dcg.worker.progress.connecting");
+            case VERIFYING -> Component.translatable("message.dcg.worker.progress.verifying");
+            default -> null;
+        };
     }
 
     static int maxThreads() {

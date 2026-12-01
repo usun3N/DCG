@@ -30,7 +30,8 @@ public abstract class ChunkMapTrackingMixin {
     ServerLevel level;
 
     @Redirect(method = "updateChunkTracking",
-            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerPlayer;untrackChunk(Lnet/minecraft/world/level/ChunkPos;)V"))
+            at = @At(value = "INVOKE", target = "Lnet/minecraft/server/level/ServerPlayer;untrackChunk(Lnet/minecraft/world/level/ChunkPos;)V"),
+            require = 0)
     private void dcg$maybeKeepChunk(ServerPlayer player, ChunkPos pos) {
         DcgServer dcg = DcgServer.get();
         if (dcg != null && dcg.streamer() != null && dcg.streamer().onVanillaUntrack(player, pos)) {

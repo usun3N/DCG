@@ -3,5 +3,16 @@
   "screen.dcg.consent.body": "This server asks players to help generate terrain. To do that, DCG runs a Minecraft dedicated server in the background on this PC while you play (it downloads the Forge server and Minecraft server files once, about 100 MB, and uses up to the configured memory).\n\nRunning a Minecraft server requires accepting the Minecraft End User License Agreement (%s).\n\nDo you agree to the Minecraft EULA and want to run the worker? You can turn it off at any time in config/dcg-client.toml (worker.enabled).",
   "screen.dcg.consent.open_eula": "Open EULA",
   "screen.dcg.consent.agree": "I agree, run the worker",
-  "screen.dcg.consent.decline": "Not now"
+  "screen.dcg.consent.decline": "Not now",
+  "message.dcg.worker.progress.bundle": "[DCG] [■□□□□] Downloading worldgen bundle...",
+  "message.dcg.worker.progress.installing": "[DCG] [■■□□□] First-time worker setup (downloading Forge server)...",
+  "message.dcg.worker.progress.starting": "[DCG] [■■■□□] Starting background worker & benchmarking...",
+  "message.dcg.worker.progress.connecting": "[DCG] [■■■■□] Connecting to background worker...",
+  "message.dcg.worker.progress.verifying": "[DCG] [■■■■■] Verifying worldgen compatibility...",
+  "message.dcg.worker.ready": "[DCG] Background worker is active!",
+  "message.dcg.worker.rejected": "[DCG] Worldgen environment differs from server (%s); worker disabled.",
+  "command.dcg.workers.empty": "[DCG] No active workers right now.",
+  "command.dcg.workers.header": "[DCG] Active workers: %s (%s threads / %s tasks running)",
+  "command.dcg.workers.entry": "  %s: %s/%s (%s%%) | %s ch/s | session %s ch",
+  "command.dcg.workers.entry_idle": "  %s: %s/%s | %s ch/s | session %s ch"
 }
