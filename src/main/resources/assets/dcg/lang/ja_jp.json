@@ -1,0 +1,7 @@
+{
+  "screen.dcg.consent.title": "Distributed Chunk Generation",
+  "screen.dcg.consent.body": "このサーバーは、プレイヤーのPCの空き能力を借りて地形生成を分担します。そのために、プレイ中このPCのバックグラウンドで専用のMinecraftサーバー（ワーカー）を動かします（初回のみForgeおよびMinecraftサーバー約100MBを自動ダウンロードし、設定された上限までのメモリを使用します）。\n\nMinecraftサーバーを実行するには、Minecraft エンドユーザー使用許諾契約書（EULA: %s）への同意が必要です。\n\nMinecraft EULA に同意してワーカーを実行しますか？この機能は config/dcg-client.toml（worker.enabled）からいつでも無効にできます。",
+  "screen.dcg.consent.open_eula": "EULA を開く",
+  "screen.dcg.consent.agree": "同意してワーカーを実行",
+  "screen.dcg.consent.decline": "今はしない"
+}

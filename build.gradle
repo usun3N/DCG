@@ -31,21 +31,21 @@ minecraft {
             workingDir = layout.projectDirectory.dir('run-client')
         }
 
-        // The authoritative server. With -PdcmWorker it runs as a stand-alone generation worker
+        // The authoritative server. With -PdcgWorker it runs as a stand-alone generation worker
         // instead (spec §3.3), in run-worker/ (FG7 derives the launch type from the run name, so the
-        // worker reuses the server run). Attach with `/dcm debug worker attach 25599 devtoken`, or set
+        // worker reuses the server run). Attach with `/dcg debug worker attach 25599 devtoken`, or set
         // worker.externalAddress=127.0.0.1:25599 / worker.externalToken=devtoken on a client.
         register('server') {
             args '--nogui'
-            // -PdcmSameWorkerCheck: cross-checked tasks may be computed twice by the same worker (determinism test)
-            if (providers.gradleProperty('dcmSameWorkerCheck').isPresent()) {
-                systemProperty 'dcm.debug.sameWorkerCheck', 'true'
+            // -PdcgSameWorkerCheck: cross-checked tasks may be computed twice by the same worker (determinism test)
+            if (providers.gradleProperty('dcgSameWorkerCheck').isPresent()) {
+                systemProperty 'dcg.debug.sameWorkerCheck', 'true'
             }
-            if (providers.gradleProperty('dcmWorker').isPresent()) {
+            if (providers.gradleProperty('dcgWorker').isPresent()) {
                 workingDir = layout.projectDirectory.dir('run-worker')
-                systemProperty 'dcm.mode', 'worker'
-                systemProperty 'dcm.port', '25599'
-                systemProperty 'dcm.token', 'devtoken'
+                systemProperty 'dcg.mode', 'worker'
+                systemProperty 'dcg.port', '25599'
+                systemProperty 'dcg.token', 'devtoken'
             }
         }
     }
@@ -106,7 +106,7 @@ renamer.enableMixinRefmaps {
 }
 renamer.mappings(minecraft.dependency.toSrg)
 renamer.classes(tasks.named('jar', Jar)) {
-    // build/libs/dcm-<version>.jar  ← put this one in mods/
+    // build/libs/dcg-<version>.jar  ← put this one in mods/
     archiveClassifier = ''
     mappings renamer.mixin.generatedMappings
 }

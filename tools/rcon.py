@@ -1,6 +1,6 @@
 """Minimal RCON client for the dev server / worker.
 
-usage: python tools/rcon.py [--port 25575] [--password dcmdev] "command" ["command" ...]
+usage: python tools/rcon.py [--port 25575] [--password dcgdev] "command" ["command" ...]
 """
 import argparse
 import socket
@@ -33,7 +33,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=25575)
-    ap.add_argument("--password", default="dcmdev")
+    ap.add_argument("--password", default="dcgdev")
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("commands", nargs="+")
     args = ap.parse_args()

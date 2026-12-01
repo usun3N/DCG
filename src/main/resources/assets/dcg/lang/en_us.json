@@ -1,0 +1,7 @@
+{
+  "screen.dcg.consent.title": "Distributed Chunk Generation",
+  "screen.dcg.consent.body": "This server asks players to help generate terrain. To do that, DCG runs a Minecraft dedicated server in the background on this PC while you play (it downloads the Forge server and Minecraft server files once, about 100 MB, and uses up to the configured memory).\n\nRunning a Minecraft server requires accepting the Minecraft End User License Agreement (%s).\n\nDo you agree to the Minecraft EULA and want to run the worker? You can turn it off at any time in config/dcg-client.toml (worker.enabled).",
+  "screen.dcg.consent.open_eula": "Open EULA",
+  "screen.dcg.consent.agree": "I agree, run the worker",
+  "screen.dcg.consent.decline": "Not now"
+}
