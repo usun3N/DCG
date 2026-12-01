@@ -25,6 +25,7 @@ build
 eclipse
 run
 run-worker
+run-client
 run-data
 repo
 

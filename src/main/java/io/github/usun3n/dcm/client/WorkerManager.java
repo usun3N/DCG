@@ -192,7 +192,13 @@ public final class WorkerManager {
         try {
             client = WorkerClient.connect(host, port, token, new WorkerClient.Listener() {
                 @Override
-                public void onReady(Map<String, String> fp) {
+                public void onReady(Map<String, String> ready) {
+                    Map<String, String> fp = new java.util.LinkedHashMap<>(ready);
+                    if (!DcmClientConfig.WORKER_EXTERNAL_ADDRESS.get().trim().isEmpty()) {
+                        // Development: an external worker was not started from this server's bundle.
+                        DcmMod.LOGGER.warn("[DCM] external worker: assuming it matches the server's worldgen bundle");
+                        fp.put("bundle", HexFormat.of().formatHex(hello.bundleHash()));
+                    }
                     String[] names = fp.keySet().toArray(new String[0]);
                     String[] hashes = new String[names.length];
                     for (int i = 0; i < names.length; i++) {

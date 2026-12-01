@@ -39,10 +39,25 @@ public abstract class ChunkMapTrackingMixin {
         player.untrackChunk(pos);
     }
 
+    /**
+     * Whether {@code updateChunkScheduling} was entered without a holder. Recorded at HEAD because the
+     * method reassigns its holder parameter, so at RETURN the argument no longer shows the original
+     * value. Server thread only, not re-entrant.
+     */
+    @org.spongepowered.asm.mixin.Unique
+    private boolean dcm$enteredWithoutHolder;
+
+    @Inject(method = "updateChunkScheduling", at = @At("HEAD"))
+    private void dcm$beforeScheduling(long pos, int newLevel, @Nullable ChunkHolder holder, int oldLevel,
+                                      CallbackInfoReturnable<ChunkHolder> cir) {
+        dcm$enteredWithoutHolder = holder == null;
+    }
+
     @Inject(method = "updateChunkScheduling", at = @At("RETURN"))
     private void dcm$onHolder(long pos, int newLevel, @Nullable ChunkHolder holder, int oldLevel,
                               CallbackInfoReturnable<ChunkHolder> cir) {
-        if (holder == null && cir.getReturnValue() != null) {
+        if (dcm$enteredWithoutHolder && cir.getReturnValue() != null) {
+            dcm$enteredWithoutHolder = false;
             DcmServer dcm = DcmServer.get();
             if (dcm != null) {
                 dcm.onHolderCreated(level, pos);

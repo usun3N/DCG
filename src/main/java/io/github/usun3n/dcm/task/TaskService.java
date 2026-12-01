@@ -101,6 +101,8 @@ public final class TaskService {
     long revoked;
     long mismatches;
     long b1Used;
+    /** Results that arrived but could not be injected, by reason (spec §10.1). */
+    final Map<Injector.Outcome, Integer> notInjected = new java.util.EnumMap<>(Injector.Outcome.class);
 
     public static final class WorkerInfo {
         final WorkerLink link;
@@ -894,6 +896,7 @@ public final class TaskService {
                 tileExpirations.remove(t.tileKey);
             } else {
                 DcmMod.LOGGER.debug("[DCM] task {} not injected: {}", t.id, outcome);
+                notInjected.merge(outcome, 1, Integer::sum);
                 if (t.state == Task.State.COMMITTING) {
                     abandon(t, true);
                 }
@@ -1101,8 +1104,8 @@ public final class TaskService {
     public String statsLine() {
         long active = tasks.size();
         long assigned = tasks.values().stream().filter(t -> t.state == Task.State.ASSIGNED).count();
-        return String.format("tasks: active=%d assigned=%d injected=%d (%d chunks) rejected=%d expired=%d revoked=%d mismatch=%d",
-                active, assigned, injected, injectedChunks, rejected, expired, revoked, mismatches);
+        return String.format("tasks: active=%d assigned=%d injected=%d (%d chunks) rejected=%d expired=%d revoked=%d mismatch=%d notInjected=%s",
+                active, assigned, injected, injectedChunks, rejected, expired, revoked, mismatches, notInjected);
     }
 
     public List<String> workerLines() {

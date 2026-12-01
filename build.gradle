@@ -26,8 +26,9 @@ minecraft {
             args "-mixin.config=${mod_id}.mixins.json"
         }
 
-        // Normal client (connects to the dev server)
+        // Normal client (connects to the dev server). Own folder so it does not share logs/config with the server.
         register('client') {
+            workingDir = layout.projectDirectory.dir('run-client')
         }
 
         // The authoritative server. With -PdcmWorker it runs as a stand-alone generation worker
