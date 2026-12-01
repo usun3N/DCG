@@ -172,9 +172,15 @@ public final class DcmMessages {
 
     // ---------------------------------------------------------------- tasks (§7.4)
 
-    /** C→S every 2 s. */
+    /**
+     * C→S every 2 s.
+     *
+     * @param maxJobs     tasks the worker runs concurrently
+     * @param benchB1     start-up benchmark: chunks/s to CARVERS with all threads (0 = not measured yet)
+     * @param benchPregen start-up benchmark: decorated chunks/s for one pregen tile (0 = not measured yet)
+     */
     public record WorkerStatus(boolean accepting, boolean idle, int running, int queued, float throughput, int fps,
-                               int threads) {
+                               int threads, int maxJobs, float benchB1, float benchPregen) {
         public void encode(FriendlyByteBuf b) {
             b.writeBoolean(accepting);
             b.writeBoolean(idle);
@@ -183,11 +189,14 @@ public final class DcmMessages {
             b.writeFloat(throughput);
             b.writeVarInt(fps);
             b.writeVarInt(threads);
+            b.writeVarInt(maxJobs);
+            b.writeFloat(benchB1);
+            b.writeFloat(benchPregen);
         }
 
         public static WorkerStatus decode(FriendlyByteBuf b) {
             return new WorkerStatus(b.readBoolean(), b.readBoolean(), b.readVarInt(), b.readVarInt(), b.readFloat(),
-                    b.readVarInt(), b.readVarInt());
+                    b.readVarInt(), b.readVarInt(), b.readVarInt(), b.readFloat(), b.readFloat());
         }
     }
 

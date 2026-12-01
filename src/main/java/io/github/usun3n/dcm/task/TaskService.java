@@ -196,10 +196,14 @@ public final class TaskService {
                 && System.currentTimeMillis() - w.statusMs < STATUS_TIMEOUT_MS;
     }
 
-    private int capacity(WorkerInfo w, int chunksPerTask) {
-        double perSec = Math.max(1.0, w.throughput());
-        int cap = (int) Math.ceil(perSec * 2.0 / Math.max(1, chunksPerTask));
-        return Math.max(1, Math.min(8, cap));
+    /**
+     * How many urgent tasks a worker may hold (spec §5.2 step 4, revised): enough for ~2 s of work at
+     * the rate it measured at start-up, never more than it runs concurrently plus a small queue.
+     * Then corrected by what the worker reports: idle slots and an empty queue → fill them; a
+     * growing queue → hold back.
+     */
+    int capacity(WorkerInfo w, int chunksPerTask) {
+        return TaskCapacity.of(w.status, w.inflight.size(), chunksPerTask);
     }
 
     // ================================================================== tick
@@ -1112,10 +1116,14 @@ public final class TaskService {
         List<String> out = new ArrayList<>();
         for (WorkerInfo w : workers.values()) {
             DcmMessages.WorkerStatus s = w.status;
-            out.add(String.format("%s: %s%s verdict=%s threads=%d tput=%.1f/s inflight=%d done=%d (%d chunks) violations=%d%s",
+            out.add(String.format("%s: %s%s verdict=%s threads=%d maxJobs=%d bench(B1=%.0f/s pregen=%.0f/s) tput=%.1f/s"
+                            + " inflight=%d/%d queued=%d done=%d (%d chunks) violations=%d%s",
                     w.link.name(), w.accepted ? "accepted" : "not-accepted", w.disabled ? " DISABLED" : "",
-                    w.verdict, s == null ? 0 : s.threads(), w.throughput(), w.inflight.size(), w.completed,
-                    w.completedChunks, w.violations, s != null && s.idle() ? " idle" : ""));
+                    w.verdict, s == null ? 0 : s.threads(), s == null ? 0 : s.maxJobs(),
+                    s == null ? 0f : s.benchB1(), s == null ? 0f : s.benchPregen(), w.throughput(),
+                    w.inflight.size(), capacity(w, DcmServerConfig.TILE_SIZE.get() * DcmServerConfig.TILE_SIZE.get()),
+                    s == null ? 0 : s.queued(), w.completed, w.completedChunks, w.violations,
+                    s != null && s.idle() ? " idle" : ""));
         }
         return out;
     }

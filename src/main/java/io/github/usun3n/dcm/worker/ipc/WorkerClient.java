@@ -18,7 +18,7 @@ public final class WorkerClient implements AutoCloseable {
     public interface Listener {
         void onReady(Map<String, String> fingerprint);
 
-        void onStatus(int running, int queued, float chunksPerSec, int heapMb, int threads);
+        void onStatus(IpcProtocol.Status status);
 
         void onResult(IpcProtocol.Result result);
 
@@ -46,8 +46,7 @@ public final class WorkerClient implements AutoCloseable {
             public void onFrame(int type, DataInputStream body) throws IOException {
                 switch (type) {
                     case IpcProtocol.READY -> listener.onReady(IpcProtocol.readFingerprint(body));
-                    case IpcProtocol.STATUS -> listener.onStatus(body.readInt(), body.readInt(), body.readFloat(),
-                            body.readInt(), body.readInt());
+                    case IpcProtocol.STATUS -> listener.onStatus(IpcProtocol.Status.read(body));
                     case IpcProtocol.RESULT -> listener.onResult(IpcProtocol.Result.read(body));
                     case IpcProtocol.ERROR -> DcmMod.LOGGER.warn("[DCM] worker error: {}", body.readUTF());
                     case IpcProtocol.HEARTBEAT -> {

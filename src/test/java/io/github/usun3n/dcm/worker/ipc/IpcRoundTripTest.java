@@ -67,7 +67,7 @@ class IpcRoundTripTest {
                 }
 
                 @Override
-                public void onStatus(int running, int queued, float chunksPerSec, int heapMb, int threads) {
+                public void onStatus(IpcProtocol.Status status) {
                 }
 
                 @Override

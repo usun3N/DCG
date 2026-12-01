@@ -53,10 +53,7 @@ public final class WorkerManager {
     private final Map<Long, byte[][]> downloads = new HashMap<>();
     private final Map<Long, DcmMessages.Assign> waitingForDownload = new HashMap<>();
 
-    private volatile int wRunning;
-    private volatile int wQueued;
-    private volatile float wThroughput;
-    private volatile int wThreads;
+    private volatile IpcProtocol.Status workerStatus = new IpcProtocol.Status(0, 0, 0f, 0, 0, 1, 0f, 0f);
     private long lastUrgentMs = System.currentTimeMillis();
     private long lastInputMs = System.currentTimeMillis();
     private int tick;
@@ -211,11 +208,8 @@ public final class WorkerManager {
                 }
 
                 @Override
-                public void onStatus(int running, int queued, float cps, int heapMb, int threads) {
-                    wRunning = running;
-                    wQueued = queued;
-                    wThroughput = cps;
-                    wThreads = threads;
+                public void onStatus(IpcProtocol.Status st) {
+                    workerStatus = st;
                 }
 
                 @Override
@@ -391,7 +385,9 @@ public final class WorkerManager {
                 }
             }
         }
-        DcmNetwork.sendToServer(new DcmMessages.WorkerStatus(accepting, idle, wRunning, wQueued, wThroughput, fps, wThreads));
+        IpcProtocol.Status w = workerStatus;
+        DcmNetwork.sendToServer(new DcmMessages.WorkerStatus(accepting, idle, w.running(), w.queued(), w.chunksPerSec(),
+                fps, w.threads(), w.maxJobs(), w.benchB1(), w.benchPregen()));
     }
 
     static int maxThreads() {
@@ -401,7 +397,9 @@ public final class WorkerManager {
 
     public String statusLine() {
         return String.format("worker: %s %s running=%d queued=%d %.1f chunks/s inflight=%d",
-                state, detail, wRunning, wQueued, wThroughput, inflight.size());
+                state, detail, workerStatus.running(), workerStatus.queued(), workerStatus.chunksPerSec(), inflight.size())
+                + String.format(" bench B1=%.0f/s pregen=%.0f/s maxJobs=%d", workerStatus.benchB1(),
+                workerStatus.benchPregen(), workerStatus.maxJobs());
     }
 
     void close() {

@@ -24,8 +24,8 @@ import net.minecraftforge.network.simple.SimpleChannel;
  */
 public final class DcmNetwork {
     /** Bump on any incompatible packet change. Also part of the fingerprint (spec §3.1). */
-    public static final String PROTOCOL = "1";
-    public static final int PROTOCOL_INT = 1;
+    public static final String PROTOCOL = "2";
+    public static final int PROTOCOL_INT = 2;
 
     public static final int MAX_SERVERBOUND_PAYLOAD = 32767;
     public static final int MAX_CLIENTBOUND_PAYLOAD = 1 << 20;

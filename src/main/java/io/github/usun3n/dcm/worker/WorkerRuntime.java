@@ -36,6 +36,7 @@ public final class WorkerRuntime {
 
     private MinecraftServer server;
     private GenerationEngine engine;
+    private WorkerBenchmark benchmark;
     private Map<String, String> fingerprint;
     private volatile IpcConnection connection;
     private ServerSocket listener;
@@ -62,7 +63,10 @@ public final class WorkerRuntime {
 
         fingerprint = Fingerprint.compute(server, System.getProperty("dcm.bundleHash", ""));
         DcmMod.LOGGER.info("[DCM] worker fingerprint {}", Fingerprint.overall(fingerprint));
-        engine = new GenerationEngine(server, Integer.getInteger("dcm.maxJobs", 4), this::sendResult);
+        // Enough concurrent tasks to keep every generation thread busy (a B1 tile is 16 chunks).
+        engine = new GenerationEngine(server, Integer.getInteger("dcm.maxJobs", Math.max(4, threads() / 2)), this::sendResult);
+        benchmark = new WorkerBenchmark(engine);
+        benchmark.start();
         startListening();
         watchParent();
         timer.scheduleAtFixedRate(this::sendStatus, 2, 2, TimeUnit.SECONDS);
@@ -167,6 +171,10 @@ public final class WorkerRuntime {
     }
 
     private void sendResult(IpcProtocol.Result r) {
+        if (r.taskId() < 0) {
+            benchmark.onResult(r); // internal benchmark task
+            return;
+        }
         IpcConnection c = connection;
         if (c != null) {
             c.trySend(IpcProtocol.RESULT, r::write, e -> DcmMod.LOGGER.warn("[DCM] could not send result", e));
@@ -181,15 +189,14 @@ public final class WorkerRuntime {
         }
         Runtime rt = Runtime.getRuntime();
         int heapMb = (int) ((rt.totalMemory() - rt.freeMemory()) >> 20);
-        int threads = Integer.getInteger("max.bg.threads", Math.max(1, rt.availableProcessors() - 1));
-        c.trySend(IpcProtocol.STATUS, o -> {
-            o.writeInt(e.running());
-            o.writeInt(e.queued());
-            o.writeFloat(e.throughput());
-            o.writeInt(heapMb);
-            o.writeInt(threads);
-        }, err -> {
+        IpcProtocol.Status s = new IpcProtocol.Status(e.running(), e.queued(), e.throughput(), heapMb, threads(),
+                e.maxConcurrent(), benchmark.b1(), benchmark.pregen());
+        c.trySend(IpcProtocol.STATUS, s::write, err -> {
         });
+    }
+
+    static int threads() {
+        return Integer.getInteger("max.bg.threads", Math.max(1, Runtime.getRuntime().availableProcessors() - 1));
     }
 
     /** Exit when the launching client process dies, or when nobody talked to us for a long time. */

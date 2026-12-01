@@ -60,8 +60,9 @@ public final class LocalWorkerLink implements WorkerLink {
             }
 
             @Override
-            public void onStatus(int running, int queued, float chunksPerSec, int heapMb, int threads) {
-                DcmMessages.WorkerStatus s = new DcmMessages.WorkerStatus(true, true, running, queued, chunksPerSec, 0, threads);
+            public void onStatus(IpcProtocol.Status st) {
+                DcmMessages.WorkerStatus s = new DcmMessages.WorkerStatus(true, true, st.running(), st.queued(),
+                        st.chunksPerSec(), 0, st.threads(), st.maxJobs(), st.benchB1(), st.benchPregen());
                 dcm.server().execute(() -> dcm.tasks().onStatus(link.id, s));
             }
 

@@ -96,6 +96,10 @@ public final class GenerationEngine {
         cancels.add(taskId);
     }
 
+    public int maxConcurrent() {
+        return maxConcurrent;
+    }
+
     public int running() {
         return running;
     }

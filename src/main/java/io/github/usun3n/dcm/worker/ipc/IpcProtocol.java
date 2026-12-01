@@ -10,7 +10,7 @@ import java.util.Map;
  * Message types and bodies of the client ⇔ worker IPC (spec §3.3.1).
  */
 public final class IpcProtocol {
-    public static final int VERSION = 1;
+    public static final int VERSION = 2;
 
     /** client → worker: {@code int version, utf token} */
     public static final int HELLO = 1;
@@ -22,7 +22,7 @@ public final class IpcProtocol {
     public static final int RESULT = 4;
     /** client → worker: {@code long taskId} */
     public static final int CANCEL = 5;
-    /** worker → client: {@code int running, int queued, float chunksPerSec, int heapMb, int threads} */
+    /** worker → client: {@link Status} */
     public static final int STATUS = 6;
     /** both directions, empty */
     public static final int HEARTBEAT = 7;
@@ -73,6 +73,32 @@ public final class IpcProtocol {
         public static Result read(DataInputStream i) throws IOException {
             return new Result(i.readLong(), i.readBoolean(), i.readUTF(), i.readLong(),
                     IpcConnection.readBytes(i, IpcConnection.MAX_FRAME));
+        }
+    }
+
+    /**
+     * Worker state, every 2 s.
+     *
+     * @param maxJobs     tasks the worker runs concurrently
+     * @param benchB1     start-up benchmark, chunks/s to CARVERS with all threads (0 until measured)
+     * @param benchPregen start-up benchmark, decorated chunks/s for one pregen tile (0 until measured)
+     */
+    public record Status(int running, int queued, float chunksPerSec, int heapMb, int threads, int maxJobs,
+                         float benchB1, float benchPregen) {
+        public void write(DataOutputStream o) throws IOException {
+            o.writeInt(running);
+            o.writeInt(queued);
+            o.writeFloat(chunksPerSec);
+            o.writeInt(heapMb);
+            o.writeInt(threads);
+            o.writeInt(maxJobs);
+            o.writeFloat(benchB1);
+            o.writeFloat(benchPregen);
+        }
+
+        public static Status read(DataInputStream i) throws IOException {
+            return new Status(i.readInt(), i.readInt(), i.readFloat(), i.readInt(), i.readInt(), i.readInt(),
+                    i.readFloat(), i.readFloat());
         }
     }
 
