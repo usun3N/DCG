@@ -156,7 +156,9 @@ public final class BlobStreamer {
                 s.requested.clear();
                 s.tickets.clear();
             }
-            s.allowance = Math.min(s.allowance + bytesPerTick, 2L * bytesPerTick * 20);
+            // Cap burst to <= 256 KiB (~0.25s) so blob traffic does not head-of-line block sound/gameplay packets.
+            long maxBurst = Math.min(256L * 1024, Math.max(bytesPerTick * 5L, 64L * 1024));
+            s.allowance = Math.min(s.allowance + bytesPerTick, maxBurst);
             sendBlobs(s, player);
             if ((tick + (s.player.hashCode() & 0xFF)) % PASS_INTERVAL_TICKS == 0) {
                 pass(s, player);
