@@ -188,6 +188,8 @@ public final class TaskService {
         w.disabled = disabled;
         if (disabled) {
             revokeAllOf(w);
+        } else {
+            w.violations = 0;
         }
         return true;
     }
@@ -688,6 +690,17 @@ public final class TaskService {
         if (t.state != Task.State.PREPARING) {
             return;
         }
+        // Reject the whole tile if any chunk in the lock range (interior OR 1-chunk border) has
+        // already moved past FEATURES; otherwise the worker would return initialize_light/full and
+        // fail server validation.
+        for (long pos : t.outputs) {
+            CompoundTag tag = inputs.get(pos);
+            ChunkStatus status = tag == null ? null : ChunkStatus.byName(tag.getString("Status"));
+            if (status != null && status.isOrAfter(ChunkStatus.INITIALIZE_LIGHT)) {
+                abandon(t, false);
+                return;
+            }
+        }
         ChunkRect interior = Tiles.tileRect(tx, tz, size);
         LongArrayList order = new LongArrayList();
         for (int z = interior.minZ(); z <= interior.maxZ(); z++) {
@@ -695,11 +708,6 @@ public final class TaskService {
                 long pos = ChunkPos.asLong(x, z);
                 CompoundTag tag = inputs.get(pos);
                 ChunkStatus status = tag == null ? null : ChunkStatus.byName(tag.getString("Status"));
-                if (status != null && status.isOrAfter(ChunkStatus.INITIALIZE_LIGHT)) {
-                    // Finished or being finished by the server: this tile is not ours (§6A.1).
-                    abandon(t, false);
-                    return;
-                }
                 if (status == null || !status.isOrAfter(ChunkStatus.FEATURES)) {
                     order.add(pos);
                 }
@@ -814,6 +822,13 @@ public final class TaskService {
         } catch (IOException | ChunkNbtInspector.InvalidChunkException e) {
             violation(w, "invalid result for task " + taskId + ": " + e.getMessage());
             rejected++;
+            t.rejections++;
+            if (t.rejections >= 2) {
+                // Avoid a single poisoned task disabling every worker in turn.
+                tileBlacklist.put(t.tileKey, System.currentTimeMillis() + TILE_BLACKLIST_MS);
+                abandon(t, true);
+                return;
+            }
             if (t.assignments.isEmpty() && t.state == Task.State.ASSIGNED) {
                 t.state = Task.State.READY;
             }

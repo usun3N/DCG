@@ -45,6 +45,7 @@ public final class Task {
     State state = State.PREPARING;
     final List<Assignment> assignments = new ArrayList<>();
     int expirations;
+    int rejections;
     double eta;
     /** Commit only when this many matching results arrived. */
     int requiredResults = 1;
