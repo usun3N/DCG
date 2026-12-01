@@ -140,6 +140,22 @@ public final class ServerBlobService {
         });
     }
 
+    /** Build a blob from a chunk that is loaded right now, without waiting for a save. */
+    public void captureLoaded(ServerLevel level, LevelChunk chunk) {
+        onChunkSaved(level, chunk);
+    }
+
+    /** Run on the blob I/O thread (keeps store reads ordered after pending writes). */
+    public void submit(Runnable task) {
+        io.execute(() -> {
+            try {
+                task.run();
+            } catch (RuntimeException e) {
+                DcmMod.LOGGER.warn("[DCM] blob I/O task failed", e);
+            }
+        });
+    }
+
     /** Revisions that changed since the last poll. Drained by the streamer on the server thread. */
     @Nullable
     public BlobChange pollChanges() {

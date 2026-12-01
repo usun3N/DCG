@@ -12,10 +12,8 @@ import net.minecraftforge.server.ServerLifecycleHooks;
  * <p>The view distance sent to clients ({@code PlayerList.getViewDistance()}) is not changed.
  */
 public final class ViewDistancePolicy {
-    /**
-     * Kept off until the blob streamer (M1) is in place; otherwise players would simply see less.
-     */
-    public static final boolean ENABLED = false;
+    /** Master switch for the clamp (in addition to {@code cache.enabled}). */
+    public static final boolean ENABLED = true;
 
     private ViewDistancePolicy() {
     }

@@ -6,10 +6,15 @@
   "refmap": "dcm.refmap.json",
   "mixins": [
     "ChunkMapAccessor",
-    "ChunkMapViewDistanceMixin"
+    "ChunkMapTrackingMixin",
+    "ChunkMapViewDistanceMixin",
+    "MinecraftServerMixin",
+    "ServerChunkCacheInvoker",
+    "WorkerSkipSpawnMixin"
   ],
   "client": [
-    "client.ClientChunkCacheMixin"
+    "client.ClientChunkCacheMixin",
+    "client.ClientPacketListenerAccessor"
   ],
   "server": [],
   "injectors": {

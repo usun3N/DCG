@@ -16,6 +16,8 @@ public final class DcmClientConfig {
     /** Empty = use the Java running the client. */
     public static final ForgeConfigSpec.ConfigValue<String> WORKER_JAVA_PATH;
     public static final ForgeConfigSpec.BooleanValue WORKER_KEEP_WORLD;
+    public static final ForgeConfigSpec.ConfigValue<String> WORKER_EXTERNAL_ADDRESS;
+    public static final ForgeConfigSpec.ConfigValue<String> WORKER_EXTERNAL_TOKEN;
 
     /** 0 = auto (half of maxThreads). */
     public static final ForgeConfigSpec.IntValue PREGEN_THREADS;
@@ -40,6 +42,10 @@ public final class DcmClientConfig {
                 .define("javaPath", "");
         WORKER_KEEP_WORLD = b.comment("Keep the worker's scratch world after disconnecting.")
                 .define("keepWorld", false);
+        WORKER_EXTERNAL_ADDRESS = b.comment("Development: use an already running worker at \"host:port\" instead of launching one.")
+                .define("externalAddress", "");
+        WORKER_EXTERNAL_TOKEN = b.comment("Development: IPC token of the external worker (-Ddcm.token).")
+                .define("externalToken", "");
         b.pop();
 
         b.push("pregen");
