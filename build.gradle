@@ -1,0 +1,117 @@
+plugins {
+    id 'eclipse'
+    id 'idea'
+    id 'java'
+    id 'net.minecraftforge.gradle' version '[7.0.29,8.0)'
+    id 'net.minecraftforge.renamer' version '1.1.8'
+}
+
+version = mod_version
+group = mod_group_id
+base.archivesName = mod_id
+
+// Minecraft 1.20.1 ships Java 17 to end users.
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+
+minecraft {
+    mappings channel: mapping_channel, version: mapping_version
+
+    // META-INF/accesstransformer.cfg is picked up automatically once it exists.
+    // accessTransformer = true
+
+    runs {
+        configureEach {
+            workingDir.convention layout.projectDirectory.dir('run')
+            systemProperty 'forge.logging.console.level', 'debug'
+            args "-mixin.config=${mod_id}.mixins.json"
+        }
+
+        // Normal client (connects to the dev server)
+        register('client') {
+        }
+
+        // The authoritative server
+        register('server') {
+            args '--nogui'
+        }
+
+        // Stand-alone generation worker, as the client mod would launch it (spec §3.3).
+        // Normally started by the client; this run is for developing the worker in isolation.
+        register('worker') {
+            workingDir = layout.projectDirectory.dir('run-worker')
+            systemProperty 'dcm.mode', 'worker'
+            args '--nogui'
+        }
+    }
+}
+
+repositories {
+    minecraft.mavenizer(it)
+    maven fg.forgeMaven
+    maven fg.minecraftLibsMaven
+    mavenCentral()
+}
+
+dependencies {
+    implementation minecraft.dependency("net.minecraftforge:forge:$minecraft_version-$forge_version")
+
+    annotationProcessor "org.spongepowered:mixin:${mixin_version}:processor"
+
+    testImplementation platform("org.junit:junit-bom:${junit_version}")
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('processResources', ProcessResources) {
+    var replaceProperties = [
+            minecraft_version: minecraft_version, minecraft_version_range: minecraft_version_range,
+            forge_version: forge_version, forge_version_range: forge_version_range,
+            loader_version_range: loader_version_range,
+            mod_id: mod_id, mod_name: mod_name, mod_license: mod_license, mod_version: mod_version,
+            mod_authors: mod_authors, mod_description: mod_description,
+    ]
+    inputs.property('replaceProperties', replaceProperties)
+
+    filesMatching(['META-INF/mods.toml', 'pack.mcmeta']) {
+        expand replaceProperties
+    }
+}
+
+tasks.named('jar', Jar) {
+    manifest {
+        attributes([
+                'Specification-Title'   : mod_id,
+                'Specification-Vendor'  : mod_authors,
+                'Specification-Version' : '1',
+                'Implementation-Title'  : project.name,
+                'Implementation-Version': project.version,
+                'Implementation-Vendor' : mod_authors,
+                'MixinConfigs'          : "${mod_id}.mixins.json",
+        ])
+    }
+    // Dev-named jar. The deployable (SRG-named) jar is produced by renameJar below.
+    archiveClassifier = 'unobfuscated'
+}
+
+// Mixin refmap generation and SRG remapping (1.20.1 runs on SRG names in production).
+renamer.enableMixinRefmaps {
+    config "${mod_id}.mixins.json"
+    refMap = "${mod_id}.refmap.json"
+}
+renamer.mappings(minecraft.dependency.toSrg)
+renamer.classes(tasks.named('jar', Jar)) {
+    // build/libs/dcm-<version>.jar  ← put this one in mods/
+    archiveClassifier = ''
+    mappings renamer.mixin.generatedMappings
+}
+tasks.named('assemble') { dependsOn 'renameJar' }
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('test', Test) {
+    useJUnitPlatform()
+}
+
+idea.module { downloadJavadoc = downloadSources = true }

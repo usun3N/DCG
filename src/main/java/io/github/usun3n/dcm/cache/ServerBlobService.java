@@ -1,0 +1,180 @@
+package io.github.usun3n.dcm.cache;
+
+import io.github.usun3n.dcm.DcmMod;
+import io.netty.buffer.Unpooled;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Queue;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import net.minecraft.SharedConstants;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.chunk.ChunkAccess;
+import net.minecraft.world.level.chunk.ImposterProtoChunk;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.storage.LevelResource;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Server side of feature A storage (spec §4.1, §4.2): turns every chunk save into a blob.
+ *
+ * <p>The packet is built on the main thread (it reads block entities and light), compression,
+ * hashing and file I/O run on a single low-priority I/O thread. A changed digest bumps the
+ * revision and is reported through {@link #pollChanges()} for {@code CacheInvalidate}.
+ */
+public final class ServerBlobService {
+    /** Upper bound for one decoded blob (also used by the client). */
+    public static final int MAX_BLOB_BYTES = 8 * 1024 * 1024;
+
+    public record BlobChange(String dimension, int x, int z, long revision) {
+    }
+
+    private static volatile ServerBlobService instance;
+
+    private final UUID worldId;
+    private final BlobStore store;
+    private final ExecutorService io;
+    private final Queue<BlobChange> changes = new ConcurrentLinkedQueue<>();
+
+    private final AtomicLong written = new AtomicLong();
+    private final AtomicLong unchanged = new AtomicLong();
+    private final AtomicLong failed = new AtomicLong();
+    private final AtomicLong rawBytes = new AtomicLong();
+    private final AtomicInteger queued = new AtomicInteger();
+
+    private ServerBlobService(UUID worldId, BlobStore store) {
+        this.worldId = worldId;
+        this.store = store;
+        this.io = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "dcm-blob-io");
+            t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY + 1);
+            return t;
+        });
+    }
+
+    @Nullable
+    public static ServerBlobService get() {
+        return instance;
+    }
+
+    public static void start(MinecraftServer server) throws IOException {
+        Path dcmDir = server.getWorldPath(LevelResource.ROOT).resolve("dcm");
+        UUID worldId = WorldIdentity.loadOrCreate(dcmDir);
+        int dataVersion = SharedConstants.getCurrentVersion().getDataVersion().getVersion();
+        BlobStore store = BlobStore.open(dcmDir.resolve("blobs"), dataVersion);
+        instance = new ServerBlobService(worldId, store);
+        DcmMod.LOGGER.info("[DCM] blob store ready (worldId={}, dataVersion={})", worldId, dataVersion);
+    }
+
+    public static void stop() {
+        ServerBlobService s = instance;
+        instance = null;
+        if (s == null) {
+            return;
+        }
+        s.io.shutdown();
+        try {
+            if (!s.io.awaitTermination(60, TimeUnit.SECONDS)) {
+                DcmMod.LOGGER.warn("[DCM] blob I/O did not finish in 60s; {} saves dropped", s.queued.get());
+                s.io.shutdownNow();
+            }
+            s.store.close();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException e) {
+            DcmMod.LOGGER.error("[DCM] failed to close blob store", e);
+        }
+    }
+
+    public UUID worldId() {
+        return worldId;
+    }
+
+    public BlobStore store() {
+        return store;
+    }
+
+    /** Must be called on the server thread, from the chunk save path. */
+    public void onChunkSaved(ServerLevel level, ChunkAccess chunk) {
+        LevelChunk full = unwrap(chunk);
+        if (full == null) {
+            return; // proto chunks are never streamed (spec §4.2)
+        }
+        byte[] payload;
+        try {
+            payload = encode(level, full);
+        } catch (RuntimeException e) {
+            failed.incrementAndGet();
+            DcmMod.LOGGER.warn("[DCM] could not encode blob for {} {}", level.dimension().location(), full.getPos(), e);
+            return;
+        }
+        String dimension = level.dimension().location().toString();
+        int x = full.getPos().x;
+        int z = full.getPos().z;
+        queued.incrementAndGet();
+        io.execute(() -> {
+            try {
+                BlobRegionFile.PutResult r = store.put(dimension, x, z, payload);
+                rawBytes.addAndGet(payload.length);
+                if (r.changed()) {
+                    written.incrementAndGet();
+                    changes.add(new BlobChange(dimension, x, z, r.revision()));
+                } else {
+                    unchanged.incrementAndGet();
+                }
+            } catch (IOException | RuntimeException e) {
+                failed.incrementAndGet();
+                DcmMod.LOGGER.warn("[DCM] failed to store blob {} {},{}", dimension, x, z, e);
+            } finally {
+                queued.decrementAndGet();
+            }
+        });
+    }
+
+    /** Revisions that changed since the last poll. Drained by the streamer on the server thread. */
+    @Nullable
+    public BlobChange pollChanges() {
+        return changes.poll();
+    }
+
+    public String statsLine() {
+        return String.format("blobs: written=%d unchanged=%d failed=%d queued=%d avgRaw=%dB",
+                written.get(), unchanged.get(), failed.get(), queued.get(),
+                written.get() + unchanged.get() == 0 ? 0 : rawBytes.get() / (written.get() + unchanged.get()));
+    }
+
+    @Nullable
+    private static LevelChunk unwrap(ChunkAccess chunk) {
+        if (chunk instanceof LevelChunk lc) {
+            return lc;
+        }
+        if (chunk instanceof ImposterProtoChunk imposter) {
+            return imposter.getWrapped();
+        }
+        return null;
+    }
+
+    /** The blob payload is the vanilla chunk packet body (spec §4.2). */
+    static byte[] encode(ServerLevel level, LevelChunk chunk) {
+        ClientboundLevelChunkWithLightPacket packet =
+                new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null);
+        FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer(16 * 1024));
+        try {
+            packet.write(buf);
+            byte[] out = new byte[buf.readableBytes()];
+            buf.readBytes(out);
+            return out;
+        } finally {
+            buf.release();
+        }
+    }
+}

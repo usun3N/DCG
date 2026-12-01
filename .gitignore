@@ -1,0 +1,32 @@
+# eclipse
+bin
+*.launch
+.settings
+.metadata
+.classpath
+.project
+
+# idea
+out
+*.ipr
+*.iws
+*.iml
+.idea
+
+# vscode
+.vscode
+
+# gradle
+build
+.gradle
+.kotlin
+
+# runs
+eclipse
+run
+run-worker
+run-data
+repo
+
+# claude
+.claude/settings.local.json
