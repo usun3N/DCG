@@ -30,6 +30,8 @@ run-data
 repo
 test-server
 release
+logs
+*.log
 
 # claude
 .claude/settings.local.json
