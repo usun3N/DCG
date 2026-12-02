@@ -29,6 +29,7 @@ run-client
 run-data
 repo
 test-server
+release
 
 # claude
 .claude/settings.local.json
