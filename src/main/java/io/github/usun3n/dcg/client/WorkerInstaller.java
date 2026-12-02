@@ -13,6 +13,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -240,14 +241,15 @@ public final class WorkerInstaller {
             }
             IModFile file = info.getFile();
             Path path = file.getFilePath();
-            if (Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")) {
+            if (path.getFileSystem().equals(FileSystems.getDefault())
+                    && Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")) {
                 jars.add(path);
             } else if (id.equals(DcgMod.MOD_ID)) {
                 throw new IOException("dcg is not running from a jar (development environment): use worker.externalAddress");
             }
         }
         for (Path jar : jars) {
-            Files.copy(jar, modsDir.resolve(jar.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(jar, modsDir.resolve(jar.getFileName().toString()), StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
