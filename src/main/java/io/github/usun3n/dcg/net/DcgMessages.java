@@ -15,10 +15,15 @@ public final class DcgMessages {
     // ---------------------------------------------------------------- handshake (§7.1)
 
     /** S→C right after login. */
+    /**
+     * {@code cacheKey}: what the client cache must be keyed with — DataVersion, the hash of the numeric
+     * registry ids blobs depend on, and the server store's epoch (see {@code RegistryIdHash}).
+     */
     public record Hello(int protocol, UUID worldId, int dataVersion, int streamDistanceCap, int trackDistance,
-                        int features, byte[] bundleHash, long bundleSize) {
+                        int features, byte[] bundleHash, long bundleSize, String cacheKey) {
         public static final int FEATURE_CACHE = 1;
         public static final int FEATURE_TASKS = 2;
+        static final int MAX_CACHE_KEY = 256;
 
         public void encode(FriendlyByteBuf b) {
             b.writeVarInt(protocol);
@@ -29,11 +34,12 @@ public final class DcgMessages {
             b.writeVarInt(features);
             b.writeByteArray(bundleHash);
             b.writeVarLong(bundleSize);
+            b.writeUtf(cacheKey, MAX_CACHE_KEY);
         }
 
         public static Hello decode(FriendlyByteBuf b) {
             return new Hello(b.readVarInt(), b.readUUID(), b.readVarInt(), b.readVarInt(), b.readVarInt(), b.readVarInt(),
-                    b.readByteArray(64), b.readVarLong());
+                    b.readByteArray(64), b.readVarLong(), b.readUtf(MAX_CACHE_KEY));
         }
     }
 

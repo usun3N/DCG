@@ -166,9 +166,11 @@ public final class DcgServer {
         }
         int track = ((ChunkMapAccessor) player.serverLevel().getChunkSource().chunkMap).dcg$getViewDistance();
         int cap = streamer != null ? streamer.streamDistanceCap() : 0;
+        ServerBlobService blobs = ServerBlobService.get();
+        String cacheKey = blobs != null ? blobs.clientCacheKey() : "";
         DcgNetwork.send(player, new DcgMessages.Hello(DcgNetwork.PROTOCOL_INT, worldId,
                 SharedConstants.getCurrentVersion().getDataVersion().getVersion(), cap, track, features,
-                bundle.hash(), bundle.size()));
+                bundle.hash(), bundle.size(), cacheKey));
     }
 
     public void onPlayerLeave(ServerPlayer player) {

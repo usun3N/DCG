@@ -76,18 +76,33 @@ public final class BundleService {
                 }
             }
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            List<String> redactedFiles = new ArrayList<>();
+            int redactedValues = 0;
             try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
                 for (var e : files.entrySet()) {
+                    byte[] data = Files.readAllBytes(e.getValue());
+                    if (isConfigEntry(e.getKey())) {
+                        SecretRedactor.Result r = SecretRedactor.redact(e.getKey(), data);
+                        if (r.redacted() > 0) {
+                            data = r.data();
+                            redactedValues += r.redacted();
+                            redactedFiles.add(e.getKey());
+                        }
+                    }
                     ZipEntry entry = new ZipEntry(e.getKey());
                     entry.setTime(FIXED_TIME);
                     zip.putNextEntry(entry);
-                    zip.write(Files.readAllBytes(e.getValue()));
+                    zip.write(data);
                     zip.closeEntry();
                 }
             }
             bundle = bytes.toByteArray();
             hash = HexFormat.of().parseHex(Fingerprint.sha(bundle));
             DcgMod.LOGGER.info("[DCG] worldgen bundle: {} files, {} KiB, {}", files.size(), bundle.length >> 10, hashHex());
+            if (!redactedFiles.isEmpty()) {
+                // Names only: the values themselves must never reach the log either.
+                DcgMod.LOGGER.info("[DCG] worldgen bundle: blanked {} secret value(s) in {}", redactedValues, redactedFiles);
+            }
         } catch (IOException e) {
             DcgMod.LOGGER.error("[DCG] could not build the worldgen bundle; workers disabled", e);
             bundle = new byte[0];
@@ -162,6 +177,11 @@ public final class BundleService {
             }
         }
         return false;
+    }
+
+    /** Config files from the server (not datapacks or level.dat): scanned for secrets before bundling. */
+    static boolean isConfigEntry(String bundlePath) {
+        return bundlePath.startsWith("config-root/") || bundlePath.startsWith("serverconfig/");
     }
 
     private static void addTree(TreeMap<String, Path> files, Path dir, String prefix) throws IOException {

@@ -111,6 +111,8 @@ leaseMs = 180000                 # 装飾込みの 8x8 タイルが重い場合�
 worldgenConfigs = ["config/biomesoplenty/*.toml", "config/terralith.json"]
 ```
 
+生成束に入れる設定ファイルは、送る前に自動で機密値を空にします（0.2.0 以降）。対象は `token`・`password`・`webhook`・`apiKey` などの名前を持つ値と、Discord の Webhook URL・Bot トークンです。ワールド生成の設定は変わりません。空にしたファイル名（値は出しません）はサーバーログの `[DCG] worldgen bundle: blanked ...` に出ます。
+
 ---
 
 ## 4. 管理コマンドと監視方法

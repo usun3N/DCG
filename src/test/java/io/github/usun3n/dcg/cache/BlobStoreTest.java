@@ -3,6 +3,7 @@ package io.github.usun3n.dcg.cache;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,6 +16,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class BlobStoreTest {
+    private static final String KEY_A = RegistryIdHash.storeKey(3465, "aaaa");
+    /** Same DataVersion, different registry ids (a modpack update). */
+    private static final String KEY_B = RegistryIdHash.storeKey(3465, "bbbb");
+
     @TempDir
     Path dir;
 
@@ -26,7 +31,7 @@ class BlobStoreTest {
 
     @Test
     void dimensionsAndRegionsAreSeparate() throws IOException {
-        try (BlobStore s = BlobStore.open(dir, 3465)) {
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
             s.put("minecraft:overworld", 0, 0, payload(1));
             s.put("minecraft:the_nether", 0, 0, payload(2));
             s.put("minecraft:overworld", -1, -1, payload(3));
@@ -40,22 +45,50 @@ class BlobStoreTest {
     }
 
     @Test
-    void dataVersionChangeWipesStore() throws IOException {
-        try (BlobStore s = BlobStore.open(dir, 3465)) {
+    void registryIdChangeWipesStoreAndIssuesNewEpoch() throws IOException {
+        String epoch;
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
             s.put("minecraft:overworld", 0, 0, payload(1));
+            epoch = s.epoch();
         }
-        try (BlobStore s = BlobStore.open(dir, 3465)) {
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
             assertEquals(1, s.entry("minecraft:overworld", 0, 0).revision());
+            assertEquals(epoch, s.epoch());
         }
-        try (BlobStore s = BlobStore.open(dir, 3700)) {
+        try (BlobStore s = BlobStore.open(dir, KEY_B)) {
             assertFalse(s.entry("minecraft:overworld", 0, 0).present());
             assertEquals(0, s.entry("minecraft:overworld", 0, 0).revision());
+            assertNotEquals(epoch, s.epoch());
+        }
+    }
+
+    @Test
+    void deletedStoreGetsNewEpochSoOldClientRevisionsAreNotTrusted() throws IOException {
+        String epoch;
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
+            epoch = s.epoch();
+        }
+        Files.delete(dir.resolve("meta.properties"));
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
+            assertNotEquals(epoch, s.epoch());
+            assertNotEquals(RegistryIdHash.clientKey(KEY_A, epoch), RegistryIdHash.clientKey(KEY_A, s.epoch()));
+        }
+    }
+
+    @Test
+    void storeFromOlderReleaseWithoutKeyIsWiped() throws IOException {
+        Files.writeString(dir.resolve("meta.properties"), "dataVersion=3465\nformat=1\n");
+        Files.createDirectories(dir.resolve("minecraft/overworld"));
+        Files.writeString(dir.resolve("minecraft/overworld/r.0.0.dcb"), "stale");
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
+            assertFalse(Files.exists(dir.resolve("minecraft/overworld/r.0.0.dcb")));
+            assertFalse(s.entry("minecraft:overworld", 0, 0).present());
         }
     }
 
     @Test
     void diskLimitEvictsOldestFiles() throws IOException {
-        try (BlobStore s = BlobStore.open(dir, 3465)) {
+        try (BlobStore s = BlobStore.open(dir, KEY_A)) {
             for (int r = 0; r < 5; r++) {
                 s.put("minecraft:overworld", r * 32, 0, payload(r));
             }

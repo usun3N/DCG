@@ -66,9 +66,13 @@ public final class ClientCache {
         this.trackDistance = trackDistance;
     }
 
-    public static ClientCache open(UUID worldId, int dataVersion, int streamDistance, int trackDistance) throws IOException {
+    /**
+     * @param cacheKey the server's key ({@code Hello.cacheKey}): the cache is wiped when the server's
+     *                 registry ids or blob store epoch changed, e.g. after a modpack update
+     */
+    public static ClientCache open(UUID worldId, String cacheKey, int streamDistance, int trackDistance) throws IOException {
         Path root = Minecraft.getInstance().gameDirectory.toPath().resolve("dcg-cache").resolve(worldId.toString());
-        return new ClientCache(BlobStore.open(root, dataVersion), streamDistance, trackDistance);
+        return new ClientCache(BlobStore.open(root, cacheKey), streamDistance, trackDistance);
     }
 
     public int streamDistance() {

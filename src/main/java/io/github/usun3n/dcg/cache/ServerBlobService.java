@@ -41,6 +41,7 @@ public final class ServerBlobService {
 
     private final UUID worldId;
     private final BlobStore store;
+    private final String clientCacheKey;
     private final ExecutorService io;
     private final Queue<BlobChange> changes = new ConcurrentLinkedQueue<>();
 
@@ -50,9 +51,10 @@ public final class ServerBlobService {
     private final AtomicLong rawBytes = new AtomicLong();
     private final AtomicInteger queued = new AtomicInteger();
 
-    private ServerBlobService(UUID worldId, BlobStore store) {
+    private ServerBlobService(UUID worldId, BlobStore store, String clientCacheKey) {
         this.worldId = worldId;
         this.store = store;
+        this.clientCacheKey = clientCacheKey;
         this.io = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "dcg-blob-io");
             t.setDaemon(true);
@@ -70,9 +72,15 @@ public final class ServerBlobService {
         Path dcgDir = server.getWorldPath(LevelResource.ROOT).resolve("dcg");
         UUID worldId = WorldIdentity.loadOrCreate(dcgDir);
         int dataVersion = SharedConstants.getCurrentVersion().getDataVersion().getVersion();
-        BlobStore store = BlobStore.open(dcgDir.resolve("blobs"), dataVersion);
-        instance = new ServerBlobService(worldId, store);
-        DcgMod.LOGGER.info("[DCG] blob store ready (worldId={}, dataVersion={})", worldId, dataVersion);
+        String key = RegistryIdHash.storeKey(dataVersion, RegistryIdHash.compute(server.registryAccess()));
+        BlobStore store = BlobStore.open(dcgDir.resolve("blobs"), key);
+        instance = new ServerBlobService(worldId, store, RegistryIdHash.clientKey(key, store.epoch()));
+        DcgMod.LOGGER.info("[DCG] blob store ready (worldId={}, {}, epoch={})", worldId, key, store.epoch());
+    }
+
+    /** What clients key their cache with (spec §4.4): store key + epoch, sent in {@code Hello}. */
+    public String clientCacheKey() {
+        return clientCacheKey;
     }
 
     public static void stop() {

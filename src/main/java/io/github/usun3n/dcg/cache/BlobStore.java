@@ -35,18 +35,25 @@ public final class BlobStore implements AutoCloseable {
     private static final long TOUCH_INTERVAL_MS = 60_000;
 
     private final Path root;
+    private final String epoch;
     private final LinkedHashMap<Path, BlobRegionFile> open = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<Path, Long> lastTouch = new HashMap<>();
 
-    private BlobStore(Path root) {
+    private BlobStore(Path root, String epoch) {
         this.root = root;
+        this.epoch = epoch;
     }
 
     /**
-     * Open (or create) a store. If it was written for a different DataVersion, it is wiped first
-     * (spec §4.2, §4.4).
+     * Open (or create) a store. If it was written under a different {@code compatKey}, it is wiped
+     * first (spec §4.2, §4.4).
+     *
+     * <p>Blobs are chunk packets, which carry numeric block-state, biome and block-entity-type ids.
+     * Those ids change whenever the mod set changes, so the key must include them, not only the
+     * DataVersion (see {@link RegistryIdHash}). A store created anew gets a fresh {@link #epoch()}:
+     * revisions restart at 1, so clients must not trust revisions from an earlier epoch.
      */
-    public static BlobStore open(Path root, int dataVersion) throws IOException {
+    public static BlobStore open(Path root, String compatKey) throws IOException {
         Files.createDirectories(root);
         Path meta = root.resolve(META_FILE);
         Properties props = new Properties();
@@ -55,22 +62,30 @@ public final class BlobStore implements AutoCloseable {
                 props.load(in);
             }
         }
-        String expected = Integer.toString(dataVersion);
-        if (!expected.equals(props.getProperty("dataVersion"))) {
+        String format = Integer.toString(BlobRegionFile.FORMAT_VERSION);
+        String epoch = props.getProperty("epoch");
+        if (!compatKey.equals(props.getProperty("key")) || !format.equals(props.getProperty("format")) || epoch == null) {
             deleteTree(root);
             Files.createDirectories(root);
+            epoch = java.util.UUID.randomUUID().toString();
             props.clear();
-            props.setProperty("dataVersion", expected);
-            props.setProperty("format", Integer.toString(BlobRegionFile.FORMAT_VERSION));
+            props.setProperty("key", compatKey);
+            props.setProperty("format", format);
+            props.setProperty("epoch", epoch);
             try (OutputStream out = Files.newOutputStream(meta)) {
                 props.store(out, "dcg blob store");
             }
         }
-        return new BlobStore(root);
+        return new BlobStore(root, epoch);
     }
 
     public Path root() {
         return root;
+    }
+
+    /** Random id issued when this store was (re)created; revisions are only comparable within one epoch. */
+    public String epoch() {
+        return epoch;
     }
 
     /** "minecraft:the_nether" → root/minecraft/the_nether */

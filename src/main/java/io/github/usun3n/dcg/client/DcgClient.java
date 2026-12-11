@@ -48,12 +48,13 @@ public final class DcgClient implements ClientBridge {
             DcgMod.LOGGER.warn("[DCG] server protocol {} != {}", m.protocol(), DcgNetwork.PROTOCOL_INT);
             return;
         }
-        boolean cacheOn = (m.features() & DcgMessages.Hello.FEATURE_CACHE) != 0 && m.streamDistanceCap() > 0;
+        boolean cacheOn = (m.features() & DcgMessages.Hello.FEATURE_CACHE) != 0 && m.streamDistanceCap() > 0
+                && !m.cacheKey().isEmpty();
         int sd = 0;
         if (cacheOn) {
             sd = Math.min(m.streamDistanceCap(), mc.options.renderDistance().get());
             try {
-                cache = ClientCache.open(m.worldId(), m.dataVersion(), sd, m.trackDistance());
+                cache = ClientCache.open(m.worldId(), m.cacheKey(), sd, m.trackDistance());
                 ClientStreamState.setStreamDistance(sd);
                 resizeChunkStorage();
             } catch (IOException e) {
