@@ -22,20 +22,29 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
+import java.util.stream.Stream;
 import java.util.zip.ZipInputStream;
 import net.minecraft.SharedConstants;
 import net.minecraftforge.fml.ModList;
-import net.minecraftforge.forgespi.locating.IModFile;
+import net.minecraftforge.fml.loading.FMLPaths;
+import net.minecraftforge.forgespi.language.IModFileInfo;
+import net.minecraftforge.forgespi.language.IModInfo;
 import net.minecraftforge.versions.forge.ForgeVersion;
 
 /**
@@ -187,23 +196,71 @@ public final class WorkerInstaller {
         cmd.add(worldId.toString());
 
         Files.createDirectories(dir.resolve("logs"));
+        DcgMod.LOGGER.info("[DCG] starting worker: {} (in {})", String.join(" ", maskToken(cmd)), dir);
         Process process = new ProcessBuilder(cmd).directory(dir.toFile()).redirectErrorStream(true).start();
         CompletableFuture<Integer> port = new CompletableFuture<>();
         Path log = dir.resolve("logs/worker-out.log");
-        Thread reader = new Thread(() -> pump(process.getInputStream(), log, port), "dcg-worker-stdout");
+        WorkerFailureSummary recent = new WorkerFailureSummary();
+        Thread reader = new Thread(() -> pump(process.getInputStream(), log, port, recent), "dcg-worker-stdout");
         reader.setDaemon(true);
         reader.start();
-        process.onExit().thenRun(() -> port.completeExceptionally(new IOException("worker exited with " + process.exitValue())));
+        process.onExit().thenRun(() -> {
+            if (port.isDone()) {
+                return; // exits after the ready line are handled by the IPC connection
+            }
+            try {
+                reader.join(5000); // let the reader drain the last lines of the log
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            String reason = recent.summarize();
+            DcgMod.LOGGER.warn("[DCG] worker exited before it was ready (code {}), cause: {}; full log: {}\n{}",
+                    process.exitValue(), reason == null ? "unknown" : reason, log,
+                    String.join("\n", recent.lines()));
+            port.completeExceptionally(new WorkerStartException(process.exitValue(), reason, log));
+        });
         return new Launched(process, port, token);
     }
 
-    private static void pump(InputStream in, Path log, CompletableFuture<Integer> port) {
+    /** The worker process ended before printing its ready line. */
+    public static final class WorkerStartException extends IOException {
+        private final String reason;
+        private final Path log;
+
+        WorkerStartException(int code, String reason, Path log) {
+            super("worker exited before ready (code " + code + "): " + (reason == null ? "see " + log : reason));
+            this.reason = reason;
+            this.log = log;
+        }
+
+        /** Short cause, or null if nothing recognisable was logged. */
+        public String reason() {
+            return reason;
+        }
+
+        public Path log() {
+            return log;
+        }
+    }
+
+    static List<String> maskToken(List<String> cmd) {
+        List<String> out = new ArrayList<>(cmd.size());
+        for (String a : cmd) {
+            out.add(a.startsWith("-Ddcg.token=") ? "-Ddcg.token=***" : a);
+        }
+        return out;
+    }
+
+    private static void pump(InputStream in, Path log, CompletableFuture<Integer> port, WorkerFailureSummary recent) {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
              PrintWriter w = new PrintWriter(Files.newBufferedWriter(log, StandardCharsets.UTF_8))) {
             String line;
             while ((line = r.readLine()) != null) {
                 w.println(line);
                 w.flush();
+                if (!port.isDone()) {
+                    recent.add(line);
+                }
                 int i = line.indexOf(WorkerRuntime.READY_LINE);
                 if (i >= 0) {
                     try {
@@ -218,39 +275,135 @@ public final class WorkerInstaller {
         }
     }
 
-    /** Copy the jars of the server's mods (that this client also has) into the worker's mods folder. */
+    /**
+     * Make the worker's mods folder hold exactly what the worker needs: the server's mods (minus client-only ones)
+     * with their mandatory dependencies, the language providers / libraries / locators from this client's mods
+     * folder, and dcg itself. Jars already there with the same size and timestamp are kept.
+     */
     private void syncMods(Path modsDir, Collection<String> serverMods) throws IOException {
         Files.createDirectories(modsDir);
+        List<String> missing = new ArrayList<>();
+        Set<Path> wanted = resolveFilesToCopy(serverMods, missing);
+
+        Map<String, Path> byName = new LinkedHashMap<>();
+        for (Path jar : wanted) {
+            byName.putIfAbsent(jar.getFileName().toString(), jar);
+        }
+        int removed = 0;
         try (var s = Files.list(modsDir)) {
             for (Path p : s.toList()) {
-                if (p.getFileName().toString().endsWith(".jar")) {
+                String name = p.getFileName().toString();
+                if (name.endsWith(".jar") && !byName.containsKey(name)) {
                     Files.delete(p);
+                    removed++;
                 }
             }
         }
-        Set<Path> jars = new LinkedHashSet<>();
-        Set<String> wanted = new LinkedHashSet<>(serverMods);
-        wanted.add(DcgMod.MOD_ID);
-        for (String id : wanted) {
-            if (id.equals("minecraft") || id.equals("forge")) {
+        int copied = 0;
+        for (Map.Entry<String, Path> e : byName.entrySet()) {
+            Path src = e.getValue();
+            Path dst = modsDir.resolve(e.getKey());
+            if (Files.exists(dst) && Files.size(dst) == Files.size(src)
+                    && Files.getLastModifiedTime(dst).equals(Files.getLastModifiedTime(src))) {
                 continue;
             }
-            var info = ModList.get().getModFileById(id);
+            Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
+            copied++;
+        }
+        if (missing.isEmpty()) {
+            DcgMod.LOGGER.info("[DCG] worker mods synced: {} jars ({} copied, {} removed)", byName.size(), copied, removed);
+        } else {
+            DcgMod.LOGGER.warn("[DCG] worker mods synced: {} jars ({} copied, {} removed); not found on this client: {}",
+                    byName.size(), copied, removed, missing);
+        }
+    }
+
+    private Set<Path> resolveFilesToCopy(Collection<String> serverMods, List<String> missing) throws IOException {
+        Set<Path> files = new LinkedHashSet<>();
+        ModList mods = ModList.get();
+
+        // (a) dcg itself
+        IModFileInfo self = mods.getModFileById(DcgMod.MOD_ID);
+        Path selfPath = self == null ? null : self.getFile().getFilePath();
+        if (selfPath == null || !isPlainJar(selfPath)) {
+            throw new IOException("dcg is not running from a jar (development environment): use worker.externalAddress");
+        }
+        files.add(selfPath);
+
+        // (b) the server's mods (minus client-only ones) and, recursively, their mandatory non-client dependencies
+        Deque<String> queue = new ArrayDeque<>();
+        Set<String> skippedClientOnly = new TreeSet<>();
+        for (String id : serverMods) {
+            IModFileInfo info = mods.getModFileById(id);
+            if (info != null && isClientOnly(info, id)) {
+                skippedClientOnly.add(id);
+            } else {
+                queue.add(id);
+            }
+        }
+        Set<String> seen = new HashSet<>();
+        while (!queue.isEmpty()) {
+            String id = queue.poll();
+            if (!seen.add(id) || id.equals("minecraft") || id.equals("forge") || id.equals(DcgMod.MOD_ID)) {
+                continue;
+            }
+            IModFileInfo info = mods.getModFileById(id);
             if (info == null) {
+                missing.add(id);
                 continue;
             }
-            IModFile file = info.getFile();
-            Path path = file.getFilePath();
-            if (path.getFileSystem().equals(FileSystems.getDefault())
-                    && Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar")) {
-                jars.add(path);
-            } else if (id.equals(DcgMod.MOD_ID)) {
-                throw new IOException("dcg is not running from a jar (development environment): use worker.externalAddress");
+            Path path = info.getFile().getFilePath();
+            if (isPlainJar(path)) {
+                files.add(path);
+            } // otherwise jar-in-jar: travels inside its outer jar
+            for (IModInfo mod : info.getMods()) {
+                for (IModInfo.ModVersion dep : mod.getDependencies()) {
+                    if (dep.isMandatory() && dep.getSide() != IModInfo.DependencySide.CLIENT) {
+                        queue.add(dep.getModId());
+                    }
+                }
             }
         }
-        for (Path jar : jars) {
-            Files.copy(jar, modsDir.resolve(jar.getFileName().toString()), StandardCopyOption.REPLACE_EXISTING);
+        if (!skippedClientOnly.isEmpty()) {
+            DcgMod.LOGGER.info("[DCG] worker: not copying client-only mods {}", skippedClientOnly);
         }
+
+        // (c) language providers, libraries and mod locators, which are not in the mod id list
+        Path modsDir = FMLPaths.MODSDIR.get();
+        if (Files.isDirectory(modsDir)) {
+            try (Stream<Path> s = Files.list(modsDir)) {
+                for (Path jar : s.filter(f -> f.getFileName().toString().endsWith(".jar") && Files.isRegularFile(f)).toList()) {
+                    try {
+                        if (InfrastructureJars.isInfrastructure(jar)) {
+                            files.add(jar);
+                        }
+                    } catch (IOException e) {
+                        DcgMod.LOGGER.warn("[DCG] worker sync: could not inspect {}", jar, e);
+                    }
+                }
+            }
+        }
+        return files;
+    }
+
+    private static boolean isPlainJar(Path path) {
+        return path.getFileSystem().equals(FileSystems.getDefault())
+                && Files.isRegularFile(path) && path.getFileName().toString().endsWith(".jar");
+    }
+
+    /**
+     * A mod that declares {@code displayTest="IGNORE_ALL_VERSION"} works without the other side, which in
+     * practice means a client-side mod (animations, HUDs...). It has no part in worldgen; it is still copied
+     * when another copied mod depends on it.
+     */
+    private static boolean isClientOnly(IModFileInfo file, String id) {
+        for (IModInfo mod : file.getMods()) {
+            if (mod.getModId().equals(id)) {
+                Object test = mod.getConfig().getConfigElement("displayTest").orElse(null);
+                return test != null && "IGNORE_ALL_VERSION".equals(test.toString());
+            }
+        }
+        return false;
     }
 
     /** level.dat + datapacks + serverconfig into the world, config-root/** into the instance dir. */

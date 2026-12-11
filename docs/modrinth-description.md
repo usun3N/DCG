@@ -2,7 +2,7 @@
 
 **Offload chunk generation and distant chunk loading from small friends' servers to participating players' PCs.**
 
-> **Beta Release (0.1.0) — Built for trusted friends / private community servers.**
+> **Beta Release (0.1.1) — Built for trusted friends / private community servers.**
 > Please read the **Transparency & Security** section below before installing.
 
 ---
@@ -49,7 +49,7 @@ Running a modded 1.20.1 Forge server on modest hardware (e.g., a 2-core home ser
 ## Installation
 
 - **Requirements**: Minecraft **1.20.1**, Forge **47.4.x** (tested on `47.4.29`), Java 17.
-- **Both Server and Client**: Place `dcg-0.1.0.jar` in `mods/`.
+- **Both Server and Client**: Place `dcg-0.1.1.jar` in `mods/`.
   - Datapacks (`world/datapacks`) and common modpack server configs (`config/`, `kubejs/`) are synced automatically to workers when `worldgenConfigs` is left empty.
 - **Recommended `server.properties`**:
   ```properties

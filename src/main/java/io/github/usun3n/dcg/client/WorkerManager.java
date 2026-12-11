@@ -33,6 +33,9 @@ import net.minecraftforge.network.NetworkHooks;
 public final class WorkerManager {
     public enum State { OFF, WAIT_BUNDLE, NEED_CONSENT, INSTALLING, STARTING, CONNECTING, VERIFYING, ACCEPTED, REJECTED, FAILED }
 
+    /** Bundle hash + server mod set -> worker log, for starts that failed in this game session. */
+    private static final Map<String, String> FAILED_STARTS = new ConcurrentHashMap<>();
+
     private final Minecraft mc = Minecraft.getInstance();
     private final WorkerInstaller installer;
     private final DcgMessages.Hello hello;
@@ -159,6 +162,16 @@ public final class WorkerManager {
         boolean keep = DcgClientConfig.WORKER_KEEP_WORLD.get();
         String hex = HexFormat.of().formatHex(hello.bundleHash());
         UUID worldId = hello.worldId();
+        String failureKey = hex + "|" + String.join(",", new java.util.TreeSet<>(serverMods));
+        String previous = FAILED_STARTS.get(failureKey);
+        if (previous != null) {
+            // Same bundle and mod set already failed in this game session: do not spend another ~30 s on it.
+            set(State.FAILED, "not retried: " + previous);
+            if (mc.player != null) {
+                mc.player.displayClientMessage(Component.translatable("message.dcg.worker.not_retried", previous), false);
+            }
+            return;
+        }
         Thread t = new Thread(() -> {
             try {
                 if (!installer.installed()) {
@@ -171,17 +184,37 @@ public final class WorkerManager {
                 int port = l.port().get(5, TimeUnit.MINUTES);
                 mc.execute(() -> connect("127.0.0.1", port, l.token()));
             } catch (Exception e) {
-                DcgMod.LOGGER.error("[DCG] worker start failed", e);
+                Throwable cause = e instanceof java.util.concurrent.ExecutionException && e.getCause() != null ? e.getCause() : e;
+                String msg = cause.getMessage() == null ? cause.toString() : cause.getMessage();
+                Component chat;
+                if (cause instanceof WorkerInstaller.WorkerStartException ws) {
+                    DcgMod.LOGGER.warn("[DCG] worker start failed: {}", msg);
+                    String reason = ws.reason() == null ? "unknown cause" : ws.reason();
+                    String log = displayPath(ws.log());
+                    FAILED_STARTS.put(failureKey, log);
+                    chat = Component.translatable("message.dcg.worker.failed", reason, log);
+                } else {
+                    DcgMod.LOGGER.error("[DCG] worker start failed", cause);
+                    chat = Component.translatable("message.dcg.worker.unavailable", msg);
+                }
                 mc.execute(() -> {
-                    set(State.FAILED, e.getMessage() == null ? e.toString() : e.getMessage());
+                    set(State.FAILED, msg);
                     if (mc.player != null) {
-                        mc.player.displayClientMessage(Component.literal("[DCG] worker unavailable: " + detail), false);
+                        mc.player.displayClientMessage(Component.empty(), true);
+                        mc.player.displayClientMessage(chat, false);
                     }
                 });
             }
         }, "dcg-worker-launch");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** Path relative to the game directory when possible, for chat. */
+    private String displayPath(Path p) {
+        Path game = mc.gameDirectory.toPath().toAbsolutePath().normalize();
+        Path abs = p.toAbsolutePath().normalize();
+        return (abs.startsWith(game) ? game.relativize(abs) : abs).toString().replace('\\', '/');
     }
 
     private void connect(String host, int port, String token) {
