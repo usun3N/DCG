@@ -39,36 +39,57 @@ public final class WorkerClient implements AutoCloseable {
 
     public static WorkerClient connect(String host, int port, String token, Listener listener) throws IOException {
         Socket socket = new Socket();
-        socket.connect(new InetSocketAddress(host, port), 5000);
-        WorkerClient c = new WorkerClient(new IpcConnection(socket));
-        c.connection.start("dcg-worker-ipc", new IpcConnection.Handler() {
-            @Override
-            public void onFrame(int type, DataInputStream body) throws IOException {
-                switch (type) {
-                    case IpcProtocol.READY -> listener.onReady(IpcProtocol.readFingerprint(body));
-                    case IpcProtocol.STATUS -> listener.onStatus(IpcProtocol.Status.read(body));
-                    case IpcProtocol.RESULT -> listener.onResult(IpcProtocol.Result.read(body));
-                    case IpcProtocol.ERROR -> DcgMod.LOGGER.warn("[DCG] worker error: {}", body.readUTF());
-                    case IpcProtocol.HEARTBEAT -> {
+        WorkerClient c = null;
+        try {
+            socket.connect(new InetSocketAddress(host, port), 5000);
+            c = new WorkerClient(new IpcConnection(socket));
+            WorkerClient client = c;
+            final String[] lastError = {null};
+            client.heartbeat.scheduleAtFixedRate(() -> client.connection.trySend(IpcProtocol.HEARTBEAT, o -> {
+            }, e -> {
+            }), 2, 2, TimeUnit.SECONDS);
+            client.connection.start("dcg-worker-ipc", new IpcConnection.Handler() {
+                @Override
+                public void onFrame(int type, DataInputStream body) throws IOException {
+                    switch (type) {
+                        case IpcProtocol.READY -> listener.onReady(IpcProtocol.readFingerprint(body));
+                        case IpcProtocol.STATUS -> listener.onStatus(IpcProtocol.Status.read(body));
+                        case IpcProtocol.RESULT -> listener.onResult(IpcProtocol.Result.read(body));
+                        case IpcProtocol.ERROR -> {
+                            String msg = body.readUTF();
+                            lastError[0] = msg;
+                            DcgMod.LOGGER.warn("[DCG] worker error: {}", msg);
+                        }
+                        case IpcProtocol.HEARTBEAT -> {
+                        }
+                        default -> throw new IOException("unexpected IPC message " + type);
                     }
-                    default -> throw new IOException("unexpected IPC message " + type);
+                }
+
+                @Override
+                public void onClosed(Throwable cause) {
+                    client.heartbeat.shutdownNow();
+                    String reason = cause != null ? cause.toString() : (lastError[0] != null ? lastError[0] : "closed");
+                    listener.onClosed(reason);
+                }
+            });
+            client.connection.send(IpcProtocol.HELLO, o -> {
+                o.writeInt(IpcProtocol.VERSION);
+                o.writeUTF(token);
+            });
+            return client;
+        } catch (IOException | RuntimeException e) {
+            if (c != null) {
+                c.close();
+            } else {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // best effort
                 }
             }
-
-            @Override
-            public void onClosed(Throwable cause) {
-                c.heartbeat.shutdownNow();
-                listener.onClosed(cause == null ? "closed" : cause.toString());
-            }
-        });
-        c.connection.send(IpcProtocol.HELLO, o -> {
-            o.writeInt(IpcProtocol.VERSION);
-            o.writeUTF(token);
-        });
-        c.heartbeat.scheduleAtFixedRate(() -> c.connection.trySend(IpcProtocol.HEARTBEAT, o -> {
-        }, e -> {
-        }), 2, 2, TimeUnit.SECONDS);
-        return c;
+            throw e;
+        }
     }
 
     public boolean connected() {

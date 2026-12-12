@@ -62,7 +62,13 @@ public final class BundleService {
             } else {
                 for (String glob : globs) {
                     FileSystem fs = FileSystems.getDefault();
-                    PathMatcher m = fs.getPathMatcher("glob:" + glob);
+                    PathMatcher m;
+                    try {
+                        m = fs.getPathMatcher("glob:" + glob);
+                    } catch (IllegalArgumentException ex) {
+                        DcgMod.LOGGER.warn("[DCG] ignoring invalid worldgenConfigs glob '{}': {}", glob, ex.getMessage());
+                        continue;
+                    }
                     try (Stream<Path> s = Files.walk(root.resolve("config"))) {
                         s.filter(Files::isRegularFile).forEach(p -> {
                             Path rel = root.relativize(p);
@@ -134,7 +140,12 @@ public final class BundleService {
             try (Stream<Path> s = Files.walk(dir)) {
                 List<Path> list = s.filter(Files::isRegularFile).sorted().toList();
                 for (Path p : list) {
-                    long sz = Files.size(p);
+                    long sz;
+                    try {
+                        sz = Files.size(p);
+                    } catch (IOException ignored) {
+                        continue;
+                    }
                     String rel = root.relativize(p).toString().replace('\\', '/');
                     if (!shouldAutoIncludeConfig(rel, sz)) {
                         continue;
@@ -216,10 +227,16 @@ public final class BundleService {
         if (!ready() || !java.util.Arrays.equals(requestedHash, hash)) {
             return;
         }
+        UUID id = player.getUUID();
+        for (Object[] pending : sendQueue) {
+            if (id.equals(pending[0])) {
+                return; // already sending bundle to this player
+            }
+        }
         int chunk = DcgNetwork.DOWNLOAD_FRAGMENT_BYTES;
         int total = (bundle.length + chunk - 1) / chunk;
         for (int i = 0; i < total; i++) {
-            sendQueue.add(new Object[] {player.getUUID(), i, total});
+            sendQueue.add(new Object[] {id, i, total});
         }
     }
 

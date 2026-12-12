@@ -69,11 +69,25 @@ class SecretRedactorTest {
     }
 
     @Test
-    void binaryAndNonUtf8FilesPassThroughUnchanged() {
+    void binaryPassesThroughWhileNonUtf8TextStillRedactsSecrets() {
         byte[] zip = {'P', 'K', 3, 4, (byte) 0xff, 't', 'o', 'k', 'e', 'n', '='};
         assertArrayEquals(zip, SecretRedactor.redact("config-root/config/paxi/datapacks/pack.zip", zip).data());
-        byte[] latin1 = "token = \"café\"".getBytes(StandardCharsets.ISO_8859_1);
-        assertArrayEquals(latin1, SecretRedactor.redact("config-root/config/a.toml", latin1).data());
+        byte[] latin1Secret = "token = \"café\"".getBytes(StandardCharsets.ISO_8859_1);
+        assertEquals("token = \"\"",
+                new String(SecretRedactor.redact("config-root/config/a.toml", latin1Secret).data(), StandardCharsets.ISO_8859_1));
+        byte[] latin1Safe = "biome = \"café\"".getBytes(StandardCharsets.ISO_8859_1);
+        assertArrayEquals(latin1Safe, SecretRedactor.redact("config-root/config/a.toml", latin1Safe).data());
+    }
+
+    @Test
+    void tripleQuotedTomlAndMinifiedJsonSecretsAreBlanked() {
+        String toml = "botToken = \"\"\"secret-token\"\"\"\nwebhookUrl = '''https://example.org/h'''\n";
+        String outToml = redact("config-root/config/bot.toml", toml);
+        assertEquals("botToken = \"\"\"\"\"\"\nwebhookUrl = ''''''\n", outToml);
+
+        String json = "{\"name\":\"server\",\"apiKey\":\"sk-999\",\"password\":\"hunter2\",\"enabled\":true}";
+        String outJson = redact("config-root/config/mod.json", json);
+        assertEquals("{\"name\":\"server\",\"apiKey\":\"\",\"password\":\"\",\"enabled\":true}", outJson);
     }
 
     @Test

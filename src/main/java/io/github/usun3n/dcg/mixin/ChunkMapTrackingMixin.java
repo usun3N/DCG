@@ -41,24 +41,23 @@ public abstract class ChunkMapTrackingMixin {
     }
 
     /**
-     * Whether {@code updateChunkScheduling} was entered without a holder. Recorded at HEAD because the
-     * method reassigns its holder parameter, so at RETURN the argument no longer shows the original
-     * value. Server thread only, not re-entrant.
+     * Stack of whether {@code updateChunkScheduling} was entered without a holder. Recorded at HEAD
+     * because the method reassigns its holder parameter; a stack keeps re-entrant calls safe.
      */
     @org.spongepowered.asm.mixin.Unique
-    private boolean dcg$enteredWithoutHolder;
+    private final java.util.ArrayDeque<Boolean> dcg$enteredWithoutHolder = new java.util.ArrayDeque<>();
 
     @Inject(method = "updateChunkScheduling", at = @At("HEAD"))
     private void dcg$beforeScheduling(long pos, int newLevel, @Nullable ChunkHolder holder, int oldLevel,
                                       CallbackInfoReturnable<ChunkHolder> cir) {
-        dcg$enteredWithoutHolder = holder == null;
+        dcg$enteredWithoutHolder.push(holder == null);
     }
 
     @Inject(method = "updateChunkScheduling", at = @At("RETURN"))
     private void dcg$onHolder(long pos, int newLevel, @Nullable ChunkHolder holder, int oldLevel,
                               CallbackInfoReturnable<ChunkHolder> cir) {
-        if (dcg$enteredWithoutHolder && cir.getReturnValue() != null) {
-            dcg$enteredWithoutHolder = false;
+        boolean hadNoHolder = !dcg$enteredWithoutHolder.isEmpty() && dcg$enteredWithoutHolder.pop();
+        if (hadNoHolder && cir.getReturnValue() != null) {
             DcgServer dcg = DcgServer.get();
             if (dcg != null) {
                 dcg.onHolderCreated(level, pos);

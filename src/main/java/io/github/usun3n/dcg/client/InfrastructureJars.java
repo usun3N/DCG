@@ -3,6 +3,7 @@ package io.github.usun3n.dcg.client;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
@@ -20,10 +21,20 @@ final class InfrastructureJars {
             "META-INF/services/net.minecraftforge.forgespi.locating.IDependencyLocator",
             "META-INF/services/cpw.mods.modlauncher.api.ITransformationService");
 
+    private static final List<String> CLIENT_ONLY_JAR_MARKERS = List.of(
+            "optifine", "oculus", "iris", "embeddium", "rubidium", "sodium", "vulkanmod",
+            "essential", "immediatelyfast", "entityculling");
+
     private InfrastructureJars() {
     }
 
     static boolean isInfrastructure(Path jar) throws IOException {
+        String fileName = jar.getFileName().toString().toLowerCase(Locale.ROOT);
+        for (String marker : CLIENT_ONLY_JAR_MARKERS) {
+            if (fileName.contains(marker)) {
+                return false;
+            }
+        }
         try (JarFile jf = new JarFile(jar.toFile())) {
             // OptiFine is a client-only transformation service; it must never reach a dedicated server.
             if (jf.getEntry("net/optifine/") != null || jf.getEntry("optifine/OptiFineTransformationService.class") != null) {

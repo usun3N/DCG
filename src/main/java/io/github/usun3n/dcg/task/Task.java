@@ -44,6 +44,8 @@ public final class Task {
     byte[] inputBatch;
     State state = State.PREPARING;
     final List<Assignment> assignments = new ArrayList<>();
+    /** Results currently being decoded/validated off the server thread. */
+    int validating;
     int expirations;
     int rejections;
     double eta;

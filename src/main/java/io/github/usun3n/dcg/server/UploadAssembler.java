@@ -2,7 +2,6 @@ package io.github.usun3n.dcg.server;
 
 import io.github.usun3n.dcg.cache.Digest128;
 import io.github.usun3n.dcg.net.DcgNetwork;
-import java.io.ByteArrayOutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -16,14 +15,17 @@ public final class UploadAssembler {
     static final int MAX_UPLOADS_PER_PLAYER = 16;
     static final long MAX_UPLOAD_BYTES = 64L * 1024 * 1024;
     static final long MAX_BYTES_PER_SECOND = 16L * 1024 * 1024;
+    static final long UPLOAD_TTL_MS = 60_000;
 
     private static final class Upload {
         final byte[][] parts;
         int received;
         long bytes;
+        long lastActivityMs;
 
-        Upload(int total) {
+        Upload(int total, long now) {
             parts = new byte[total][];
+            lastActivityMs = now;
         }
     }
 
@@ -54,18 +56,22 @@ public final class UploadAssembler {
         Upload u = ps.uploads.get(uploadId);
         if (u == null) {
             if (ps.uploads.size() >= MAX_UPLOADS_PER_PLAYER) {
-                return false;
+                ps.uploads.values().removeIf(up -> now - up.lastActivityMs > UPLOAD_TTL_MS);
+                if (ps.uploads.size() >= MAX_UPLOADS_PER_PLAYER) {
+                    return false;
+                }
             }
-            u = new Upload(total);
+            u = new Upload(total, now);
             ps.uploads.put(uploadId, u);
         }
-        if (u.parts.length != total || u.parts[index] != null) {
+        if (u.parts.length != total || u.parts[index] != null || u.bytes + data.length > MAX_UPLOAD_BYTES) {
             ps.uploads.remove(uploadId);
             return false;
         }
         u.parts[index] = data;
         u.received++;
         u.bytes += data.length;
+        u.lastActivityMs = now;
         return true;
     }
 
@@ -77,14 +83,17 @@ public final class UploadAssembler {
     public byte[] complete(UUID player, long uploadId, long maxBytes, long digestHi, long digestLo) {
         PlayerState ps = players.get(player);
         Upload u = ps == null ? null : ps.uploads.remove(uploadId);
-        if (u == null || u.received != u.parts.length || u.bytes > maxBytes) {
+        if (u == null || u.received != u.parts.length || u.bytes > maxBytes || u.bytes > MAX_UPLOAD_BYTES) {
             return null;
         }
-        ByteArrayOutputStream out = new ByteArrayOutputStream((int) u.bytes);
-        for (byte[] p : u.parts) {
-            out.writeBytes(p);
+        byte[] all = new byte[(int) u.bytes];
+        int offset = 0;
+        for (int i = 0; i < u.parts.length; i++) {
+            byte[] p = u.parts[i];
+            System.arraycopy(p, 0, all, offset, p.length);
+            offset += p.length;
+            u.parts[i] = null;
         }
-        byte[] all = out.toByteArray();
         Digest128 d = Digest128.of(all);
         return d.hi() == digestHi && d.lo() == digestLo ? all : null;
     }

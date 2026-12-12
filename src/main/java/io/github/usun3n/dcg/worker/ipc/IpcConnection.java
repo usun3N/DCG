@@ -34,6 +34,7 @@ public final class IpcConnection implements Closeable {
     public IpcConnection(Socket socket) throws IOException {
         this.socket = socket;
         socket.setTcpNoDelay(true);
+        socket.setSoTimeout(30_000);
         this.out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream(), 64 * 1024));
         this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
     }
@@ -56,7 +57,9 @@ public final class IpcConnection implements Closeable {
             } catch (EOFException e) {
                 // peer closed
             } catch (Throwable e) {
-                cause = e;
+                if (!closed) {
+                    cause = e;
+                }
             } finally {
                 closeQuietly();
                 handler.onClosed(cause);
@@ -79,10 +82,15 @@ public final class IpcConnection implements Closeable {
             throw new IOException("IPC frame too large: " + bytes.size());
         }
         synchronized (out) {
-            out.writeInt(bytes.size() + 1);
-            out.writeByte(type);
-            bytes.writeTo(out);
-            out.flush();
+            try {
+                out.writeInt(bytes.size() + 1);
+                out.writeByte(type);
+                bytes.writeTo(out);
+                out.flush();
+            } catch (IOException e) {
+                closeQuietly();
+                throw e;
+            }
         }
     }
 

@@ -47,13 +47,23 @@ public final class WorkerManager {
     private Path bundlePath;
 
     private volatile WorkerClient client;
-    private Process process;
+    private volatile Process process;
+    private volatile boolean closed;
 
     private record Inflight(long lease, boolean urgent) {
     }
 
+    private static final class Download {
+        final byte[][] parts;
+        int received;
+
+        Download(int total) {
+            this.parts = new byte[total][];
+        }
+    }
+
     private final Map<Long, Inflight> inflight = new ConcurrentHashMap<>();
-    private final Map<Long, byte[][]> downloads = new HashMap<>();
+    private final Map<Long, Download> downloads = new HashMap<>();
     private final Map<Long, DcgMessages.Assign> waitingForDownload = new HashMap<>();
 
     private volatile IpcProtocol.Status workerStatus = new IpcProtocol.Status(0, 0, 0f, 0, 0, 1, 0f, 0f);
@@ -174,16 +184,40 @@ public final class WorkerManager {
         }
         Thread t = new Thread(() -> {
             try {
+                if (closed || state == State.OFF) {
+                    return;
+                }
                 if (!installer.installed()) {
-                    mc.execute(() -> set(State.INSTALLING, "first run: installing the worker server"));
+                    mc.execute(() -> {
+                        if (!closed) {
+                            set(State.INSTALLING, "first run: installing the worker server");
+                        }
+                    });
                     installer.install(msg -> mc.execute(() -> detail = msg));
                 }
-                mc.execute(() -> set(State.STARTING, ""));
+                if (closed || state == State.OFF) {
+                    return;
+                }
+                mc.execute(() -> {
+                    if (!closed) {
+                        set(State.STARTING, "");
+                    }
+                });
                 WorkerInstaller.Launched l = installer.launch(worldId, bundlePath, hex, serverMods, memory, threads, keep);
+                if (closed || state == State.OFF) {
+                    l.process().destroyForcibly();
+                    return;
+                }
                 process = l.process();
                 int port = l.port().get(5, TimeUnit.MINUTES);
+                if (closed || state == State.OFF) {
+                    return;
+                }
                 mc.execute(() -> connect("127.0.0.1", port, l.token()));
             } catch (Exception e) {
+                if (closed || state == State.OFF) {
+                    return;
+                }
                 Throwable cause = e instanceof java.util.concurrent.ExecutionException && e.getCause() != null ? e.getCause() : e;
                 String msg = cause.getMessage() == null ? cause.toString() : cause.getMessage();
                 Component chat;
@@ -218,6 +252,9 @@ public final class WorkerManager {
     }
 
     private void connect(String host, int port, String token) {
+        if (closed || state == State.OFF) {
+            return;
+        }
         set(State.CONNECTING, host + ":" + port);
         try {
             client = WorkerClient.connect(host, port, token, new WorkerClient.Listener() {
@@ -285,12 +322,13 @@ public final class WorkerManager {
 
     void onAssign(DcgMessages.Assign m) {
         if (m.downloadId() != 0) {
-            byte[][] parts = downloads.remove(m.downloadId());
-            if (parts == null) {
+            Download d = downloads.get(m.downloadId());
+            if (d == null || d.received < d.parts.length) {
                 waitingForDownload.put(m.downloadId(), m);
                 return;
             }
-            forward(m, join(parts));
+            downloads.remove(m.downloadId());
+            forward(m, join(d.parts));
             return;
         }
         forward(m, m.inlineInputs());
@@ -300,21 +338,23 @@ public final class WorkerManager {
         if (m.total() <= 0 || m.total() > 1024 || m.index() < 0 || m.index() >= m.total()) {
             return;
         }
-        byte[][] parts = downloads.computeIfAbsent(m.downloadId(), k -> new byte[m.total()][]);
-        if (parts.length != m.total()) {
+        Download d = downloads.computeIfAbsent(m.downloadId(), k -> new Download(m.total()));
+        if (d.parts.length != m.total()) {
             downloads.remove(m.downloadId());
+            waitingForDownload.remove(m.downloadId());
             return;
         }
-        parts[m.index()] = m.data();
-        for (byte[] p : parts) {
-            if (p == null) {
-                return;
-            }
+        if (d.parts[m.index()] == null) {
+            d.parts[m.index()] = m.data();
+            d.received++;
+        }
+        if (d.received < d.parts.length) {
+            return;
         }
         DcgMessages.Assign waiting = waitingForDownload.remove(m.downloadId());
         if (waiting != null) {
             downloads.remove(m.downloadId());
-            forward(waiting, join(parts));
+            forward(waiting, join(d.parts));
         }
     }
 
@@ -458,8 +498,11 @@ public final class WorkerManager {
     }
 
     void close() {
+        closed = true;
         State was = state;
         state = State.OFF;
+        downloads.clear();
+        waitingForDownload.clear();
         WorkerClient c = client;
         client = null;
         if (c != null) {
@@ -473,6 +516,10 @@ public final class WorkerManager {
         if (p != null) {
             p.onExit().orTimeout(20, TimeUnit.SECONDS).exceptionally(e -> {
                 p.destroy();
+                p.onExit().orTimeout(5, TimeUnit.SECONDS).exceptionally(e2 -> {
+                    p.destroyForcibly();
+                    return p;
+                });
                 return p;
             });
         }

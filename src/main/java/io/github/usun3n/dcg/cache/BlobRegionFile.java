@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -105,8 +106,8 @@ public final class BlobRegionFile implements Closeable {
             int length = header.getInt();
             long revision = header.getLong();
             Digest128 d = Digest128.read(header);
-            if (length > 0 && (offset < HEADER_BYTES || (long) offset + length > size)) {
-                length = 0; // dangling entry, drop the blob but keep the revision
+            if (length < 0 || (length > 0 && (offset < HEADER_BYTES || (long) offset + length > size))) {
+                length = 0; // dangling or corrupt entry, drop the blob but keep the revision
                 offset = 0;
             }
             entries[i] = new Entry(offset, length, revision, d);
@@ -253,10 +254,26 @@ public final class BlobRegionFile implements Closeable {
             }
             out.force(true);
         }
-        channel.close();
-        Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        channel = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
-        System.arraycopy(moved, 0, entries, 0, ENTRIES);
+        try {
+            channel.close();
+            try {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING);
+            }
+            channel = FileChannel.open(path, StandardOpenOption.READ, StandardOpenOption.WRITE);
+            System.arraycopy(moved, 0, entries, 0, ENTRIES);
+        } catch (IOException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // best effort
+            }
+            if (!channel.isOpen()) {
+                channel = FileChannel.open(path, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+            }
+            throw e;
+        }
     }
 
     public synchronized void flush() throws IOException {

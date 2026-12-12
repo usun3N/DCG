@@ -11,6 +11,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkMap;
@@ -48,7 +49,8 @@ public final class Injector {
      *                       skipped while the remaining independent chunks are still injected
      */
     public void commit(ServerLevel level, Map<Long, CompoundTag> expectedInputs, Map<Long, CompoundTag> results,
-                       BooleanSupplier stillValid, boolean allowPartial, BiConsumer<Outcome, List<Long>> done) {
+                       BooleanSupplier stillValid, boolean allowPartial, LongPredicate chunkAllowed,
+                       BiConsumer<Outcome, List<Long>> done) {
         ChunkMap chunkMap = level.getChunkSource().chunkMap;
         List<Long> positions = new ArrayList<>(results.keySet());
         List<CompletableFuture<Optional<CompoundTag>>> reads = new ArrayList<>(positions.size());
@@ -70,7 +72,8 @@ public final class Injector {
             Outcome firstSkip = null;
             for (int i = 0; i < positions.size(); i++) {
                 long pos = positions.get(i);
-                if (acc.dcg$getVisibleChunkIfPresent(pos) != null || acc.dcg$getUpdatingChunkIfPresent(pos) != null
+                if (!chunkAllowed.test(pos)
+                        || acc.dcg$getVisibleChunkIfPresent(pos) != null || acc.dcg$getUpdatingChunkIfPresent(pos) != null
                         || acc.dcg$pendingUnloads().containsKey(pos)) {
                     if (!allowPartial) {
                         done.accept(Outcome.CHUNK_LOADED, List.of());

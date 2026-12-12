@@ -38,6 +38,7 @@ public final class WorkerRuntime {
     private GenerationEngine engine;
     private WorkerBenchmark benchmark;
     private Map<String, String> fingerprint;
+    private final Object connLock = new Object();
     private volatile IpcConnection connection;
     private ServerSocket listener;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -45,7 +46,7 @@ public final class WorkerRuntime {
         t.setDaemon(true);
         return t;
     });
-    private volatile long lastHeard = System.currentTimeMillis();
+    private volatile long lastHeardNanos = System.nanoTime();
 
     @SubscribeEvent
     public void onStarted(ServerStartedEvent event) {
@@ -82,6 +83,9 @@ public final class WorkerRuntime {
     @SubscribeEvent
     public void onStopping(ServerStoppingEvent event) {
         timer.shutdownNow();
+        if (engine != null) {
+            engine.shutdown();
+        }
         IpcConnection c = connection;
         if (c != null) {
             c.close();
@@ -133,7 +137,6 @@ public final class WorkerRuntime {
         c.start("dcg-worker-ipc", new IpcConnection.Handler() {
             @Override
             public void onFrame(int type, DataInputStream body) throws IOException {
-                lastHeard = System.currentTimeMillis();
                 if (!authed[0]) {
                     if (type != IpcProtocol.HELLO || body.readInt() != IpcProtocol.VERSION || token.isEmpty()
                             || !token.equals(body.readUTF())) {
@@ -142,14 +145,19 @@ public final class WorkerRuntime {
                         throw new IOException("unauthorized IPC client");
                     }
                     authed[0] = true;
-                    IpcConnection old = connection;
-                    connection = c;
+                    lastHeardNanos = System.nanoTime();
+                    IpcConnection old;
+                    synchronized (connLock) {
+                        old = connection;
+                        connection = c;
+                    }
                     if (old != null) {
                         old.close();
                     }
                     c.send(IpcProtocol.READY, o -> IpcProtocol.writeFingerprint(o, Fingerprint.overall(fingerprint), fingerprint));
                     return;
                 }
+                lastHeardNanos = System.nanoTime();
                 switch (type) {
                     case IpcProtocol.ASSIGN -> engine.submit(IpcProtocol.Task.read(body));
                     case IpcProtocol.CANCEL -> engine.cancel(body.readLong());
@@ -162,8 +170,17 @@ public final class WorkerRuntime {
 
             @Override
             public void onClosed(Throwable cause) {
-                if (connection == c) {
-                    connection = null;
+                boolean wasActive;
+                synchronized (connLock) {
+                    wasActive = connection == c;
+                    if (wasActive) {
+                        connection = null;
+                    }
+                }
+                if (wasActive) {
+                    if (engine != null) {
+                        engine.cancelAll();
+                    }
                     DcgMod.LOGGER.info("[DCG] controller disconnected{}", cause == null ? "" : ": " + cause);
                 }
             }
@@ -213,7 +230,8 @@ public final class WorkerRuntime {
         long idleLimit = Long.getLong("dcg.idleExitMs", pid > 0 ? 120_000L : -1L);
         if (idleLimit > 0) {
             timer.scheduleAtFixedRate(() -> {
-                if (connection == null && System.currentTimeMillis() - lastHeard > idleLimit) {
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastHeardNanos);
+                if (connection == null && elapsedMs > idleLimit) {
                     DcgMod.LOGGER.info("[DCG] no controller for {} ms; stopping worker", idleLimit);
                     server.execute(() -> server.halt(false));
                 }

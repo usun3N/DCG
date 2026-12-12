@@ -33,6 +33,8 @@ import org.jetbrains.annotations.Nullable;
 public final class ServerBlobService {
     /** Upper bound for one decoded blob (also used by the client). */
     public static final int MAX_BLOB_BYTES = 8 * 1024 * 1024;
+    /** Bound in-flight blob saves so a burst cannot OOM a low-RAM server. */
+    private static final int MAX_QUEUED_SAVES = 2048;
 
     public record BlobChange(String dimension, int x, int z, long revision) {
     }
@@ -95,11 +97,15 @@ public final class ServerBlobService {
                 DcgMod.LOGGER.warn("[DCG] blob I/O did not finish in 60s; {} saves dropped", s.queued.get());
                 s.io.shutdownNow();
             }
-            s.store.close();
         } catch (InterruptedException e) {
+            s.io.shutdownNow();
             Thread.currentThread().interrupt();
-        } catch (IOException e) {
-            DcgMod.LOGGER.error("[DCG] failed to close blob store", e);
+        } finally {
+            try {
+                s.store.close();
+            } catch (IOException e) {
+                DcgMod.LOGGER.error("[DCG] failed to close blob store", e);
+            }
         }
     }
 
@@ -116,6 +122,9 @@ public final class ServerBlobService {
         LevelChunk full = unwrap(chunk);
         if (full == null) {
             return; // proto chunks are never streamed (spec §4.2)
+        }
+        if (queued.get() >= MAX_QUEUED_SAVES) {
+            return; // backpressure: streamer will recapture on demand if needed
         }
         byte[] payload;
         try {

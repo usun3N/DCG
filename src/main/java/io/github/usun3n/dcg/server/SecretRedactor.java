@@ -3,6 +3,7 @@ package io.github.usun3n.dcg.server;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -35,6 +36,10 @@ public final class SecretRedactor {
     private static final Pattern ASSIGNMENT = Pattern.compile(
             "^(\\s*(?:[A-Za-z]:)?[\"']?([A-Za-z0-9_.\\- ]{1,80}?)[\"']?\\s*[:=]\\s*)(.*)$");
 
+    /** Inline JSON/JSON5 string pair {@code "key": "value"} for minified single-line JSON. */
+    private static final Pattern INLINE_JSON_PAIR = Pattern.compile(
+            "(\"([A-Za-z0-9_.\\- ]{1,80}?)\"\\s*:\\s*\")(?:\\\\.|[^\"\\\\])*(\")");
+
     private static final Pattern DISCORD_WEBHOOK = Pattern.compile(
             "https?://(?:[a-z]+\\.)?discord(?:app)?\\.com/api/webhooks/[A-Za-z0-9_/\\-]+", Pattern.CASE_INSENSITIVE);
     private static final Pattern DISCORD_BOT_TOKEN = Pattern.compile(
@@ -60,11 +65,12 @@ public final class SecretRedactor {
         return false;
     }
 
-    /** @return the file with secrets blanked, or the input unchanged if it is not UTF-8 text */
+    /** @return the file with secrets blanked (falls back to ISO-8859-1 if not valid UTF-8) */
     public static Result redact(String path, byte[] data) {
         if (!isText(path)) {
             return new Result(data, 0);
         }
+        Charset charset = StandardCharsets.UTF_8;
         String text;
         try {
             text = StandardCharsets.UTF_8.newDecoder()
@@ -72,7 +78,8 @@ public final class SecretRedactor {
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
                     .decode(ByteBuffer.wrap(data)).toString();
         } catch (CharacterCodingException e) {
-            return new Result(data, 0);
+            charset = StandardCharsets.ISO_8859_1;
+            text = new String(data, StandardCharsets.ISO_8859_1);
         }
         boolean unquotedValues = unquotedFormat(path);
         String[] lines = text.split("\n", -1);
@@ -90,7 +97,7 @@ public final class SecretRedactor {
             return new Result(data, 0);
         }
         CharBuffer out = CharBuffer.wrap(String.join("\n", lines));
-        ByteBuffer bytes = StandardCharsets.UTF_8.encode(out);
+        ByteBuffer bytes = charset.encode(out);
         byte[] result = new byte[bytes.remaining()];
         bytes.get(result);
         return new Result(result, count);
@@ -111,30 +118,64 @@ public final class SecretRedactor {
             return out; // comments and TOML/INI section headers
         }
         Matcher m = ASSIGNMENT.matcher(out);
-        if (!m.matches() || !SECRET_KEY.matcher(m.group(2)).find()) {
-            return out;
-        }
-        String head = m.group(1);
-        String value = m.group(3);
-        if (value.isEmpty()) {
-            return out;
-        }
-        char q = value.charAt(0);
-        if (q == '"' || q == '\'') {
-            int close = closingQuote(value, q);
-            if (close < 0) {
-                return out; // multi-line or malformed: leave it
+        if (m.matches() && SECRET_KEY.matcher(m.group(2)).find()) {
+            String head = m.group(1);
+            String value = m.group(3);
+            if (!value.isEmpty()) {
+                char q = value.charAt(0);
+                if (q == '"' || q == '\'') {
+                    String triple = q == '"' ? "\"\"\"" : "'''";
+                    if (value.startsWith(triple)) {
+                        int close = closingTripleQuote(value, triple);
+                        if (close >= 0) {
+                            return head + triple + triple + value.substring(close + 3);
+                        }
+                        return out;
+                    }
+                    int close = closingQuote(value, q);
+                    if (close >= 0) {
+                        return head + q + q + value.substring(close + 1);
+                    }
+                    return out; // multi-line or malformed: leave it
+                }
+                if (unquotedValues) {
+                    String v = value.strip();
+                    if (!v.equalsIgnoreCase("true") && !v.equalsIgnoreCase("false") && !v.matches("-?\\d+(\\.\\d+)?")) {
+                        return head;
+                    }
+                }
             }
-            return head + q + q + value.substring(close + 1);
         }
-        if (!unquotedValues) {
-            return out; // numbers, booleans, objects, arrays: not a credential string
+        // Handle minified single-line JSON/JSON5 objects like {"apiKey":"sk-123","password":"abc"}
+        if (out.indexOf('"') >= 0 && out.indexOf(':') >= 0) {
+            Matcher jm = INLINE_JSON_PAIR.matcher(out);
+            StringBuilder sb = null;
+            while (jm.find()) {
+                if (SECRET_KEY.matcher(jm.group(2)).find()) {
+                    if (sb == null) {
+                        sb = new StringBuilder();
+                    }
+                    jm.appendReplacement(sb, Matcher.quoteReplacement(jm.group(1) + jm.group(3)));
+                }
+            }
+            if (sb != null) {
+                jm.appendTail(sb);
+                return sb.toString();
+            }
         }
-        String v = value.strip();
-        if (v.equalsIgnoreCase("true") || v.equalsIgnoreCase("false") || v.matches("-?\\d+(\\.\\d+)?")) {
-            return out;
+        return out;
+    }
+
+    private static int closingTripleQuote(String value, String triple) {
+        boolean escape = triple.charAt(0) == '"';
+        for (int i = 3; i <= value.length() - 3; i++) {
+            if (escape && value.charAt(i) == '\\') {
+                i++;
+            } else if (value.startsWith(triple, i)) {
+                return i;
+            }
         }
-        return head;
+        return -1;
     }
 
     private static int closingQuote(String value, char q) {

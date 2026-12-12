@@ -159,7 +159,8 @@ public final class WorkerInstaller {
         Path world = dir.resolve("worlds").resolve(worldId.toString());
         Path marker = world.resolve("dcg-bundle.txt");
         boolean sameBundle = Files.exists(marker) && Files.readString(marker).trim().equals(bundleHash);
-        if (!keepWorld || !sameBundle) {
+        boolean freshWorld = !keepWorld || !sameBundle;
+        if (freshWorld) {
             deleteTree(world);
         }
         Files.createDirectories(world);
@@ -186,6 +187,9 @@ public final class WorkerInstaller {
         cmd.add("-Ddcg.token=" + token);
         cmd.add("-Ddcg.parentPid=" + ProcessHandle.current().pid());
         cmd.add("-Ddcg.bundleHash=" + bundleHash);
+        if (freshWorld) {
+            cmd.add("-Ddcg.freshWorld=true");
+        }
         cmd.add("-Dmax.bg.threads=" + Math.max(1, threads));
         cmd.add("-Dlog4j2.formatMsgNoLookups=true");
         cmd.add("@" + dir.relativize(argsFile()).toString().replace('\\', '/'));
@@ -392,18 +396,18 @@ public final class WorkerInstaller {
     }
 
     /**
-     * A mod that declares {@code displayTest="IGNORE_ALL_VERSION"} works without the other side, which in
-     * practice means a client-side mod (animations, HUDs...). It has no part in worldgen; it is still copied
-     * when another copied mod depends on it.
+     * Known client-only rendering/HUD/overlay mod IDs that should never be copied to the headless
+     * worker even if present in the server mod list. Do NOT skip {@code displayTest="IGNORE_ALL_VERSION"}
+     * generically, because server-side worldgen mods (Terralith, Tectonic, Structory, etc.) also use it.
      */
+    private static final Set<String> KNOWN_CLIENT_ONLY_MODS = Set.of(
+            "oculus", "iris", "embeddium", "rubidium", "sodium", "vulkanmod", "optifine",
+            "immediatelyfast", "entityculling", "sodiumextra", "reeses_sodium_options",
+            "fancymenu", "drippyloadingscreen", "essential", "xaerominimap", "xaeroworldmap",
+            "sound_physics_remastered", "presencefootsteps", "ok_zoomer");
+
     private static boolean isClientOnly(IModFileInfo file, String id) {
-        for (IModInfo mod : file.getMods()) {
-            if (mod.getModId().equals(id)) {
-                Object test = mod.getConfig().getConfigElement("displayTest").orElse(null);
-                return test != null && "IGNORE_ALL_VERSION".equals(test.toString());
-            }
-        }
-        return false;
+        return KNOWN_CLIENT_ONLY_MODS.contains(id.toLowerCase(Locale.ROOT));
     }
 
     /** level.dat + datapacks + serverconfig into the world, config-root/** into the instance dir. */
@@ -434,6 +438,14 @@ public final class WorkerInstaller {
     }
 
     static String javaExecutable() {
+        String javaHome = System.getProperty("java.home");
+        if (javaHome != null && !javaHome.isEmpty()) {
+            boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
+            Path bin = Path.of(javaHome, "bin", windows ? "java.exe" : "java");
+            if (Files.isRegularFile(bin)) {
+                return bin.toString();
+            }
+        }
         return ProcessHandle.current().info().command().orElse("java");
     }
 

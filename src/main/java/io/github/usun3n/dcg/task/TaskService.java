@@ -31,6 +31,8 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -59,6 +61,7 @@ public final class TaskService {
     private static final long UNASSIGNED_B1_TTL_MS = 15_000;
     private static final int MAX_READY_B1 = 64;
     private static final int MAX_PREPARING_PREGEN = 2;
+    private static final long MAX_RESULT_BATCH_BYTES = 128L * 1024 * 1024;
 
     /**
      * Debug (-Ddcg.debug.sameWorkerCheck=true): let the same worker compute a cross-checked task twice.
@@ -74,6 +77,11 @@ public final class TaskService {
     private final Injector injector;
     private final Path stateFile;
     private final Random random = new Random();
+    private final ExecutorService validatePool = Executors.newFixedThreadPool(2, r -> {
+        Thread th = new Thread(r, "dcg-validate");
+        th.setDaemon(true);
+        return th;
+    });
 
     private final Map<UUID, WorkerInfo> workers = new ConcurrentHashMap<>();
     private final Map<Long, Task> tasks = new LinkedHashMap<>();
@@ -139,7 +147,21 @@ public final class TaskService {
     // ================================================================== workers
 
     public void addWorker(WorkerLink link) {
-        workers.put(link.id(), new WorkerInfo(link));
+        WorkerInfo prev = workers.get(link.id());
+        WorkerInfo next = new WorkerInfo(link);
+        if (prev != null) {
+            for (long taskId : new ArrayList<>(prev.inflight)) {
+                Task t = tasks.get(taskId);
+                if (t != null) {
+                    dropAssignments(t, link.id(), false);
+                }
+            }
+            next.disabled = prev.disabled;
+            next.violations = prev.violations;
+            next.completed = prev.completed;
+            next.completedChunks = prev.completedChunks;
+        }
+        workers.put(link.id(), next);
     }
 
     @Nullable
@@ -248,7 +270,8 @@ public final class TaskService {
     public boolean isLockedNear(ResourceKey<Level> dim, int cx, int cz, int radius) {
         for (Task t : tasks.values()) {
             if (t.dimension == dim && t.state != Task.State.DONE && t.state != Task.State.ABANDONED
-                    && t.lock.expand(radius).contains(cx, cz)) {
+                    && cx >= t.lock.minX() - radius && cx <= t.lock.maxX() + radius
+                    && cz >= t.lock.minZ() - radius && cz <= t.lock.maxZ() + radius) {
                 return true;
             }
         }
@@ -413,13 +436,13 @@ public final class TaskService {
         List<Task> ready = new ArrayList<>();
         for (Task t : tasks.values()) {
             if (t.urgent && (t.state == Task.State.READY
-                    || (t.state == Task.State.ASSIGNED && t.assignments.size() < t.requiredResults))) {
+                    || (t.state == Task.State.ASSIGNED && t.assignments.size() + t.validating + t.results < t.requiredResults))) {
                 ready.add(t);
             }
         }
         ready.sort(Comparator.comparingDouble(t -> t.eta));
         for (Task t : ready) {
-            while (t.assignments.size() + t.results < t.requiredResults) {
+            while (t.assignments.size() + t.validating + t.results < t.requiredResults) {
                 WorkerInfo w = pickWorker(t, false);
                 if (w == null) {
                     settleWithoutSecondOpinion(t);
@@ -435,7 +458,7 @@ public final class TaskService {
      * commit it now (spec §5.4 / §6A.5 degrade to unverified with a single worker).
      */
     private void settleWithoutSecondOpinion(Task t) {
-        if (t.requiredResults <= 1 || (t.assignments.isEmpty() && t.digests.isEmpty())) {
+        if (t.requiredResults <= 1 || t.validating > 0 || (t.assignments.isEmpty() && t.digests.isEmpty())) {
             return;
         }
         if (SAME_WORKER_CHECK || hasOtherUsableWorker(t)) {
@@ -446,6 +469,8 @@ public final class TaskService {
             ServerLevel level = server.getLevel(t.dimension);
             if (level != null) {
                 commit(level, t);
+            } else {
+                abandon(t, true);
             }
         }
     }
@@ -455,7 +480,7 @@ public final class TaskService {
         if (after <= 0) {
             return;
         }
-        for (Task t : tasks.values()) {
+        for (Task t : new ArrayList<>(tasks.values())) {
             if (t.urgent && t.state == Task.State.ASSIGNED && t.assignments.size() == 1 && t.eta < 5.0
                     && now - t.assignments.get(0).issuedMs() > after) {
                 WorkerInfo w = pickWorker(t, false);
@@ -552,7 +577,7 @@ public final class TaskService {
                 continue;
             }
             while (t.state == Task.State.READY
-                    || (t.state == Task.State.ASSIGNED && t.assignments.size() + t.results < t.requiredResults)) {
+                    || (t.state == Task.State.ASSIGNED && t.assignments.size() + t.validating + t.results < t.requiredResults)) {
                 WorkerInfo w = pickWorker(t, true);
                 if (w == null) {
                     settleWithoutSecondOpinion(t);
@@ -811,31 +836,86 @@ public final class TaskService {
         }
         t.assignments.remove(t.assignment(workerId, lease));
         ServerLevel level = server.getLevel(t.dimension);
-        if (level == null || w == null) {
+        if (level == null) {
+            abandon(t, true);
             return;
         }
-        List<ChunkBatch.Entry> entries;
-        Map<Long, Digest128> digests;
-        try {
-            entries = ChunkBatch.decode(batch, t.outputs.length * 4 * 1024 * 1024);
-            digests = validate(level, t, entries);
-        } catch (IOException | ChunkNbtInspector.InvalidChunkException e) {
-            violation(w, "invalid result for task " + taskId + ": " + e.getMessage());
-            rejected++;
-            t.rejections++;
-            if (t.rejections >= 2) {
-                // Avoid a single poisoned task disabling every worker in turn.
-                tileBlacklist.put(t.tileKey, System.currentTimeMillis() + TILE_BLACKLIST_MS);
-                abandon(t, true);
-                return;
-            }
-            if (t.assignments.isEmpty() && t.state == Task.State.ASSIGNED) {
+        if (w == null) {
+            if (t.assignments.isEmpty() && t.validating == 0 && t.state == Task.State.ASSIGNED) {
                 t.state = Task.State.READY;
             }
             return;
         }
-        w.completed++;
-        w.completedChunks += t.outputs.length;
+        int maxBytes = (int) Math.min((long) t.outputs.length * 4L * 1024 * 1024, MAX_RESULT_BATCH_BYTES);
+        int minSection = level.getMinSection();
+        int maxSection = level.getMaxSection();
+        var biomes = level.registryAccess().registryOrThrow(Registries.BIOME);
+        int dataVersion = net.minecraft.SharedConstants.getCurrentVersion().getDataVersion().getVersion();
+        long[] outputs = t.outputs;
+        long[] decorateOrder = t.decorateOrder;
+        int kind = t.kind;
+        t.validating++;
+        try {
+            validatePool.execute(() -> {
+                List<ChunkBatch.Entry> entries = null;
+                Map<Long, Digest128> digests = null;
+                String error = null;
+                try {
+                    entries = ChunkBatch.decode(batch, maxBytes);
+                    digests = validate(minSection, maxSection, biomes, dataVersion, outputs, decorateOrder, kind, entries);
+                } catch (IOException | ChunkNbtInspector.InvalidChunkException e) {
+                    error = e.getMessage();
+                } catch (RuntimeException e) {
+                    error = e.toString();
+                }
+                List<ChunkBatch.Entry> finalEntries = entries;
+                Map<Long, Digest128> finalDigests = digests;
+                String finalError = error;
+                server.execute(() -> finishResult(workerId, taskId, finalEntries, finalDigests, finalError));
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            t.validating--;
+        }
+    }
+
+    private void finishResult(UUID workerId, long taskId, @Nullable List<ChunkBatch.Entry> entries,
+                              @Nullable Map<Long, Digest128> digests, @Nullable String error) {
+        WorkerInfo w = workers.get(workerId);
+        Task t = tasks.get(taskId);
+        if (t != null && t.validating > 0) {
+            t.validating--;
+        }
+        if (error != null) {
+            if (w != null) {
+                violation(w, "invalid result for task " + taskId + ": " + error);
+            }
+            rejected++;
+            if (t != null && t.state != Task.State.DONE && t.state != Task.State.ABANDONED) {
+                t.rejections++;
+                if (t.rejections >= 2) {
+                    // Avoid a single poisoned task disabling every worker in turn.
+                    tileBlacklist.put(t.tileKey, System.currentTimeMillis() + TILE_BLACKLIST_MS);
+                    abandon(t, true);
+                    return;
+                }
+                if (t.assignments.isEmpty() && t.validating == 0 && t.state == Task.State.ASSIGNED) {
+                    t.state = Task.State.READY;
+                }
+            }
+            return;
+        }
+        if (t == null || t.state == Task.State.ABANDONED) {
+            return;
+        }
+        ServerLevel level = server.getLevel(t.dimension);
+        if (level == null) {
+            abandon(t, true);
+            return;
+        }
+        if (w != null) {
+            w.completed++;
+            w.completedChunks += t.outputs.length;
+        }
 
         // Compare with another worker's result for the same task, if any (hedge / cross-check).
         for (Map.Entry<UUID, Map<Long, Digest128>> other : t.digests.entrySet()) {
@@ -848,7 +928,9 @@ public final class TaskService {
                 if (ow != null && ow != w) {
                     violation(ow, "result mismatch on task " + t.id);
                 }
-                violation(w, "result mismatch on task " + t.id);
+                if (w != null) {
+                    violation(w, "result mismatch on task " + t.id);
+                }
                 if (t.state != Task.State.DONE) {
                     abandon(t, true);
                     if (!t.urgent) {
@@ -868,7 +950,7 @@ public final class TaskService {
             t.firstResultWorker = workerId;
         }
         if (t.results < t.requiredResults) {
-            if (t.assignments.isEmpty()) {
+            if (t.assignments.isEmpty() && t.validating == 0) {
                 t.state = Task.State.READY; // need another worker
             }
             return;
@@ -876,25 +958,26 @@ public final class TaskService {
         commit(level, t);
     }
 
-    private Map<Long, Digest128> validate(ServerLevel level, Task t, List<ChunkBatch.Entry> entries)
+    private static Map<Long, Digest128> validate(int minSection, int maxSection,
+                                                 net.minecraft.core.Registry<net.minecraft.world.level.biome.Biome> biomes,
+                                                 int dataVersion, long[] outputs, long[] decorateOrder, int kind,
+                                                 List<ChunkBatch.Entry> entries)
             throws ChunkNbtInspector.InvalidChunkException {
         Set<Long> expected = new HashSet<>();
-        for (long p : t.outputs) {
+        for (long p : outputs) {
             expected.add(p);
         }
         Set<Long> interior = new HashSet<>();
-        for (long p : t.decorateOrder) {
+        for (long p : decorateOrder) {
             interior.add(p);
         }
-        var biomes = level.registryAccess().registryOrThrow(Registries.BIOME);
-        int dataVersion = net.minecraft.SharedConstants.getCurrentVersion().getDataVersion().getVersion();
         Map<Long, Digest128> out = new HashMap<>();
         for (ChunkBatch.Entry e : entries) {
             if (!expected.remove(e.pos()) || e.data() == null) {
                 throw new ChunkNbtInspector.InvalidChunkException("unexpected or empty chunk " + new ChunkPos(e.pos()));
             }
             Set<String> statuses;
-            if (t.kind == Task.KIND_B1) {
+            if (kind == Task.KIND_B1) {
                 statuses = Set.of(STATUS_CARVERS);
             } else if (interior.contains(e.pos())) {
                 statuses = Set.of(STATUS_FEATURES);
@@ -902,7 +985,7 @@ public final class TaskService {
                 statuses = Set.of(STATUS_CARVERS, STATUS_FEATURES);
             }
             ChunkNbtInspector.Expectation ex = new ChunkNbtInspector.Expectation(
-                    level.getMinSection(), level.getMaxSection(), dataVersion, statuses,
+                    minSection, maxSection, dataVersion, statuses,
                     name -> {
                         ResourceLocation rl = ResourceLocation.tryParse(name);
                         return rl != null && BuiltInRegistries.BLOCK.containsKey(rl);
@@ -916,7 +999,7 @@ public final class TaskService {
                         return rl != null && BuiltInRegistries.ENTITY_TYPE.containsKey(rl)
                                 && BuiltInRegistries.ENTITY_TYPE.get(rl) != EntityType.PLAYER;
                     },
-                    t.kind == Task.KIND_PREGEN);
+                    kind == Task.KIND_PREGEN);
             out.put(e.pos(), ChunkNbtInspector.inspect(ChunkPos.getX(e.pos()), ChunkPos.getZ(e.pos()), e.data(), ex));
         }
         if (!expected.isEmpty()) {
@@ -939,7 +1022,8 @@ public final class TaskService {
             return;
         }
         t.state = Task.State.COMMITTING;
-        injector.commit(level, t.inputs, results, () -> t.state == Task.State.COMMITTING, allowPartial, (outcome, written) -> {
+        injector.commit(level, t.inputs, results, () -> t.state == Task.State.COMMITTING, allowPartial,
+                pos -> !allowPartial || !t.revokedChunks.contains(pos), (outcome, written) -> {
             if (outcome == Injector.Outcome.INJECTED) {
                 injected++;
                 injectedChunks += written.size();
@@ -1016,7 +1100,7 @@ public final class TaskService {
         Task.Assignment a = t.assignment(workerId, lease);
         if (a != null) {
             t.assignments.remove(a);
-            if (t.assignments.isEmpty() && t.state == Task.State.ASSIGNED) {
+            if (t.assignments.isEmpty() && t.validating == 0 && t.state == Task.State.ASSIGNED) {
                 t.state = Task.State.READY;
             }
         }
@@ -1066,12 +1150,13 @@ public final class TaskService {
                     expired++;
                 }
             }
-            if (any && t.assignments.isEmpty() && t.state == Task.State.ASSIGNED) {
+            if (any && t.assignments.isEmpty() && t.validating == 0 && t.state == Task.State.ASSIGNED) {
                 t.expirations++;
                 int count = tileExpirations.merge(t.tileKey, 1, Integer::sum);
                 if (t.expirations >= 3 || count >= 3) {
                     // Spec §8: the server keeps this tile.
                     tileBlacklist.put(t.tileKey, now + TILE_BLACKLIST_MS);
+                    tileExpirations.remove(t.tileKey);
                     abandon(t, false);
                 } else {
                     t.state = Task.State.READY;
@@ -1104,7 +1189,7 @@ public final class TaskService {
                 }
             }
         }
-        if (t.assignments.isEmpty() && t.state == Task.State.ASSIGNED) {
+        if (t.assignments.isEmpty() && t.validating == 0 && t.state == Task.State.ASSIGNED) {
             t.state = Task.State.READY;
         }
     }
@@ -1279,6 +1364,7 @@ public final class TaskService {
     }
 
     public void shutdown() {
+        validatePool.shutdownNow();
         for (Task t : new ArrayList<>(tasks.values())) {
             abandon(t, true);
         }

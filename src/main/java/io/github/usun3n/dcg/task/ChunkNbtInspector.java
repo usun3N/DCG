@@ -62,6 +62,7 @@ public final class ChunkNbtInspector {
         }
 
         MessageDigest md = sha256();
+        ByteBuffer packBuf = ByteBuffer.allocate(BLOCKS_PER_SECTION * 8);
         ListTag sections = tag.getList("sections", Tag.TAG_COMPOUND);
         List<CompoundTag> sorted = new ArrayList<>();
         for (int i = 0; i < sections.size(); i++) {
@@ -85,12 +86,12 @@ public final class ChunkNbtInspector {
             }
             md.update(intBytes(y));
             if (s.contains("block_states", Tag.TAG_COMPOUND)) {
-                hashBlocks(s.getCompound("block_states"), e, md, y);
+                hashBlocks(s.getCompound("block_states"), e, md, packBuf, y);
             } else {
                 md.update((byte) 0);
             }
             if (s.contains("biomes", Tag.TAG_COMPOUND)) {
-                hashBiomes(s.getCompound("biomes"), e, md, y);
+                hashBiomes(s.getCompound("biomes"), e, md, packBuf, y);
             } else {
                 md.update((byte) 0);
             }
@@ -148,6 +149,13 @@ public final class ChunkNbtInspector {
             }
             keys.sort(null);
             md.update(String.join("\n", keys).getBytes(StandardCharsets.UTF_8));
+        } else {
+            // B1 (CARVERS) must not carry block entities, entities, or scheduled ticks.
+            for (String forbidden : new String[] {"block_entities", "entities", "block_ticks", "fluid_ticks"}) {
+                if (!tag.getList(forbidden, Tag.TAG_COMPOUND).isEmpty()) {
+                    throw new InvalidChunkException("unexpected " + forbidden + " in non-decorated chunk");
+                }
+            }
         }
         ByteBuffer d = ByteBuffer.wrap(md.digest());
         return new Digest128(d.getLong(), d.getLong());
@@ -155,7 +163,8 @@ public final class ChunkNbtInspector {
 
     // ------------------------------------------------------------------ sections
 
-    private static void hashBlocks(CompoundTag states, Expectation e, MessageDigest md, int y) throws InvalidChunkException {
+    private static void hashBlocks(CompoundTag states, Expectation e, MessageDigest md, ByteBuffer packBuf, int y)
+            throws InvalidChunkException {
         ListTag palette = states.getList("palette", Tag.TAG_COMPOUND);
         int n = palette.size();
         if (n == 0) {
@@ -172,10 +181,11 @@ public final class ChunkNbtInspector {
         }
         int bits = blockBits(n);
         long[] data = states.getLongArray("data");
-        hashPacked(md, keys, data, bits, BLOCKS_PER_SECTION, "blocks", y);
+        hashPacked(md, packBuf, keys, data, bits, BLOCKS_PER_SECTION, "blocks", y);
     }
 
-    private static void hashBiomes(CompoundTag biomes, Expectation e, MessageDigest md, int y) throws InvalidChunkException {
+    private static void hashBiomes(CompoundTag biomes, Expectation e, MessageDigest md, ByteBuffer packBuf, int y)
+            throws InvalidChunkException {
         ListTag palette = biomes.getList("palette", Tag.TAG_STRING);
         int n = palette.size();
         if (n == 0) {
@@ -190,7 +200,7 @@ public final class ChunkNbtInspector {
             keys[i] = fnv(id);
         }
         int bits = ceilLog2(n);
-        hashPacked(md, keys, biomes.getLongArray("data"), bits, BIOMES_PER_SECTION, "biomes", y);
+        hashPacked(md, packBuf, keys, biomes.getLongArray("data"), bits, BIOMES_PER_SECTION, "biomes", y);
     }
 
     /** Bits per entry used by vanilla when serializing block states with a palette of {@code n}. */
@@ -206,9 +216,9 @@ public final class ChunkNbtInspector {
         return n <= 1 ? 0 : 32 - Integer.numberOfLeadingZeros(n - 1);
     }
 
-    private static void hashPacked(MessageDigest md, long[] keys, long[] data, int bits, int count, String what, int y)
-            throws InvalidChunkException {
-        ByteBuffer buf = ByteBuffer.allocate(count * 8);
+    private static void hashPacked(MessageDigest md, ByteBuffer buf, long[] keys, long[] data, int bits, int count,
+                                   String what, int y) throws InvalidChunkException {
+        buf.clear();
         if (bits == 0) {
             if (keys.length != 1) {
                 throw new InvalidChunkException(what + " palette without data in section " + y);
@@ -232,7 +242,7 @@ public final class ChunkNbtInspector {
                 buf.putLong(keys[index]);
             }
         }
-        md.update(buf.array());
+        md.update(buf.array(), 0, count * 8);
     }
 
     // ------------------------------------------------------------------ helpers

@@ -62,10 +62,16 @@ public final class IpcProtocol {
 
     /** @param chunks {@link io.github.usun3n.dcg.task.ChunkBatch} of all outputs (only if ok) */
     public record Result(long taskId, boolean ok, String error, long millis, byte[] chunks) {
+        private static final int MAX_ERROR_CHARS = 16_000;
+
         public void write(DataOutputStream o) throws IOException {
             o.writeLong(taskId);
             o.writeBoolean(ok);
-            o.writeUTF(error == null ? "" : error);
+            String err = error == null ? "" : error;
+            if (err.length() > MAX_ERROR_CHARS) {
+                err = err.substring(0, MAX_ERROR_CHARS);
+            }
+            o.writeUTF(err);
             o.writeLong(millis);
             IpcConnection.writeBytes(o, chunks);
         }

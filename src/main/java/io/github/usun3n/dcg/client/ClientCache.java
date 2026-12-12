@@ -15,11 +15,13 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -40,6 +42,11 @@ import net.minecraft.world.level.ChunkPos;
  * and is not applied.
  */
 public final class ClientCache {
+    private static final int MAX_APPLIES_PER_TICK = 8;
+
+    private record PendingApply(ResourceLocation dim, long pos, byte[] payload, int epoch, boolean fromHit) {
+    }
+
     private final Minecraft mc = Minecraft.getInstance();
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "dcg-cache-io");
@@ -52,8 +59,11 @@ public final class ClientCache {
     private final int trackDistance;
     private final Long2IntOpenHashMap vanillaEpoch = new Long2IntOpenHashMap();
     private final LongOpenHashSet loaded = new LongOpenHashSet();
+    private final ArrayDeque<PendingApply> pendingApplies = new ArrayDeque<>();
+    private ResourceLocation currentDim;
     private boolean applyingBlob;
     private volatile boolean broken;
+    private volatile boolean closed;
     private int tick;
 
     long hits;
@@ -82,20 +92,24 @@ public final class ClientCache {
     // ------------------------------------------------------------------ messages (main thread)
 
     public void onManifest(DcgMessages.Manifest m) {
-        if (broken) {
+        if (broken || closed) {
             return;
         }
         ClientLevel level = mc.level;
         if (level == null || !level.dimension().location().equals(m.dimension())) {
             return;
         }
+        checkDimension(level);
         String dim = m.dimension().toString();
         int[] epochs = new int[m.positions().length];
         for (int i = 0; i < epochs.length; i++) {
             epochs[i] = vanillaEpoch.get(m.positions()[i]);
         }
         io.execute(() -> {
-            List<Object[]> hit = new ArrayList<>();
+            if (closed || broken) {
+                return;
+            }
+            List<PendingApply> hit = new ArrayList<>();
             LongArrayList missing = new LongArrayList();
             for (int i = 0; i < m.positions().length; i++) {
                 long pos = m.positions()[i];
@@ -105,7 +119,7 @@ public final class ClientCache {
                             ? store.readPayload(dim, ChunkPos.getX(pos), ChunkPos.getZ(pos), ServerBlobService.MAX_BLOB_BYTES)
                             : null;
                     if (payload != null) {
-                        hit.add(new Object[] {pos, payload, epochs[i]});
+                        hit.add(new PendingApply(m.dimension(), pos, payload, epochs[i], true));
                     } else {
                         missing.add(pos);
                     }
@@ -114,11 +128,10 @@ public final class ClientCache {
                 }
             }
             mc.execute(() -> {
-                for (Object[] h : hit) {
-                    if (apply(m.dimension(), (Long) h[0], (byte[]) h[1], (Integer) h[2])) {
-                        hits++;
-                    }
+                if (closed || broken) {
+                    return;
                 }
+                pendingApplies.addAll(hit);
                 if (!missing.isEmpty()) {
                     DcgNetwork.sendToServer(new DcgMessages.CacheReply(m.dimension(), missing.toLongArray()));
                 }
@@ -127,16 +140,20 @@ public final class ClientCache {
     }
 
     public void onBlob(DcgMessages.Blob m) {
-        if (broken) {
+        if (broken || closed) {
             return;
         }
         ClientLevel level = mc.level;
         if (level == null || !level.dimension().location().equals(m.dimension())) {
             return;
         }
+        checkDimension(level);
         int epoch = vanillaEpoch.get(m.pos());
         String dim = m.dimension().toString();
         io.execute(() -> {
+            if (closed || broken) {
+                return;
+            }
             byte[] payload;
             try {
                 payload = BlobCodec.decompress(m.stored(), ServerBlobService.MAX_BLOB_BYTES);
@@ -152,11 +169,22 @@ public final class ClientCache {
             }
             byte[] p = payload;
             mc.execute(() -> {
-                if (apply(m.dimension(), m.pos(), p, epoch)) {
-                    fetched++;
+                if (closed || broken) {
+                    return;
                 }
+                pendingApplies.add(new PendingApply(m.dimension(), m.pos(), p, epoch, false));
             });
         });
+    }
+
+    private void checkDimension(ClientLevel level) {
+        ResourceLocation dim = level.dimension().location();
+        if (!dim.equals(currentDim)) {
+            currentDim = dim;
+            loaded.clear();
+            vanillaEpoch.clear();
+            pendingApplies.clear();
+        }
     }
 
     private boolean apply(ResourceLocation dimension, long pos, byte[] payload, int epochAtRequest) {
@@ -224,7 +252,21 @@ public final class ClientCache {
 
     /** Main thread, every client tick. */
     public void tick() {
-        if (broken || ++tick % 20 != 0 || mc.player == null || mc.getConnection() == null) {
+        if (broken || closed || mc.player == null || mc.getConnection() == null || mc.level == null) {
+            return;
+        }
+        checkDimension(mc.level);
+        for (int i = 0; i < MAX_APPLIES_PER_TICK && !pendingApplies.isEmpty() && !broken; i++) {
+            PendingApply p = pendingApplies.pollFirst();
+            if (apply(p.dim(), p.pos(), p.payload(), p.epoch())) {
+                if (p.fromHit()) {
+                    hits++;
+                } else {
+                    fetched++;
+                }
+            }
+        }
+        if (++tick % 20 != 0) {
             return;
         }
         ChunkPos c = mc.player.chunkPosition();
@@ -265,6 +307,8 @@ public final class ClientCache {
     }
 
     public void close() {
+        closed = true;
+        pendingApplies.clear();
         io.execute(() -> {
             try {
                 store.close();
@@ -273,6 +317,14 @@ public final class ClientCache {
             }
         });
         io.shutdown();
+        try {
+            if (!io.awaitTermination(5, TimeUnit.SECONDS)) {
+                io.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            io.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     int trackDistance() {

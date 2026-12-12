@@ -49,6 +49,8 @@ public final class BlobStreamer {
     private static final int PASS_INTERVAL_TICKS = 5;
     private static final int MAX_CANDIDATES_PER_PASS = 1024;
     private static final int MAX_TICKETS_PER_SESSION = 8;
+    private static final int MAX_CAPTURES_PER_PASS = 16;
+    private static final int CAPTURE_COOLDOWN_TICKS = 100;
     private static final int TICKET_LIFETIME = 300;
 
     private final MinecraftServer server;
@@ -68,12 +70,14 @@ public final class BlobStreamer {
     static final class Session {
         final UUID player;
         volatile ResourceKey<Level> dimension;
+        volatile int dimEpoch;
         volatile int streamDistance;
         final ConcurrentHashMap<Long, Long> known = new ConcurrentHashMap<>();
         final ConcurrentLinkedQueue<Long> requested = new ConcurrentLinkedQueue<>();
         final AtomicBoolean passInFlight = new AtomicBoolean();
         final AtomicBoolean sendInFlight = new AtomicBoolean();
         final Long2IntOpenHashMap tickets = new Long2IntOpenHashMap();
+        final Long2IntOpenHashMap captureCooldown = new Long2IntOpenHashMap();
         long allowance;
 
         Session(UUID player, ResourceKey<Level> dimension, int streamDistance) {
@@ -152,9 +156,11 @@ public final class BlobStreamer {
             }
             if (player.level().dimension() != s.dimension) {
                 s.dimension = player.level().dimension();
+                s.dimEpoch++;
                 s.known.clear();
                 s.requested.clear();
                 s.tickets.clear();
+                s.captureCooldown.clear();
             }
             // Cap burst to <= 256 KiB (~0.25s) so blob traffic does not head-of-line block sound/gameplay packets.
             long maxBurst = Math.min(256L * 1024, Math.max(bytesPerTick * 5L, 64L * 1024));
@@ -173,7 +179,17 @@ public final class BlobStreamer {
             long revision = change.revision();
             for (Session s : sessions.values()) {
                 if (s.dimension.location().toString().equals(change.dimension())) {
-                    s.known.computeIfPresent(pos, (k, v) -> v == revision ? v : KNOWN_PENDING);
+                    s.known.computeIfPresent(pos, (k, v) -> {
+                        if (v == revision) {
+                            return v;
+                        }
+                        // First save after leaving vanilla tracking: client already has this live state,
+                        // so record the revision without triggering a redundant re-send.
+                        if (v == KNOWN_LIVE) {
+                            return revision;
+                        }
+                        return KNOWN_PENDING;
+                    });
                 }
             }
         }
@@ -197,6 +213,7 @@ public final class BlobStreamer {
             return !ChunkMap.isChunkInRange(x, z, center.x, center.z, sd + 1) || ChunkMap.isChunkInRange(x, z, vx, vz, track);
         });
         s.tickets.long2IntEntrySet().removeIf(e -> tick - e.getIntValue() > TICKET_LIFETIME);
+        s.captureCooldown.long2IntEntrySet().removeIf(e -> tick - e.getIntValue() > CAPTURE_COOLDOWN_TICKS);
 
         float yaw = player.getYRot() * Mth.DEG_TO_RAD;
         double lookX = -Mth.sin(yaw);
@@ -283,15 +300,18 @@ public final class BlobStreamer {
 
         // Build blobs for what does not exist yet: capture loaded chunks, load (or generate) the rest.
         ServerLevel level = player.serverLevel();
+        int captured = 0;
         for (int i = 0; i < missing.size(); i++) {
             long pos = missing.getLong(i);
             int x = ChunkPos.getX(pos);
             int z = ChunkPos.getZ(pos);
             LevelChunk loaded = level.getChunkSource().getChunkNow(x, z);
             if (loaded != null) {
-                if (!s.tickets.containsKey(pos) || tick - s.tickets.get(pos) > 20) {
+                if (captured < MAX_CAPTURES_PER_PASS
+                        && (!s.captureCooldown.containsKey(pos) || tick - s.captureCooldown.get(pos) > CAPTURE_COOLDOWN_TICKS)) {
                     blobs.captureLoaded(level, loaded);
-                    s.tickets.put(pos, tick - TICKET_LIFETIME + 100); // don't capture again for ~5 s
+                    s.captureCooldown.put(pos, tick);
+                    captured++;
                 }
                 continue;
             }
@@ -326,13 +346,14 @@ public final class BlobStreamer {
         }
         s.sendInFlight.set(true);
         long budget = s.allowance;
+        int epoch = s.dimEpoch;
         String dim = s.dimension.location().toString();
         var dimLoc = s.dimension.location();
         blobs.submit(() -> {
             long sent = 0;
             try {
                 Long pos;
-                while (sent < budget && (pos = s.requested.poll()) != null) {
+                while (sent < budget && s.dimEpoch == epoch && (pos = s.requested.poll()) != null) {
                     if (!s.known.containsKey(pos)) {
                         continue;
                     }
@@ -340,6 +361,9 @@ public final class BlobStreamer {
                     int z = ChunkPos.getZ(pos);
                     BlobRegionFile.Entry e = blobs.store().entry(dim, x, z);
                     byte[] stored = e.present() ? blobs.store().readStored(dim, x, z) : null;
+                    if (s.dimEpoch != epoch) {
+                        break;
+                    }
                     if (stored == null) {
                         s.known.put(pos, KNOWN_PENDING);
                         continue;
@@ -349,7 +373,9 @@ public final class BlobStreamer {
                         continue;
                     }
                     DcgNetwork.send(player, new DcgMessages.Blob(dimLoc, pos, e.revision(), e.digest().hi(), e.digest().lo(), stored));
-                    s.known.put(pos, e.revision());
+                    if (s.dimEpoch == epoch) {
+                        s.known.put(pos, e.revision());
+                    }
                     sent += stored.length;
                     blobsSent.incrementAndGet();
                 }

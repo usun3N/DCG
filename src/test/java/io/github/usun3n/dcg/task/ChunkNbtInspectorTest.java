@@ -151,6 +151,20 @@ class ChunkNbtInspectorTest {
     }
 
     @Test
+    void rejectsForbiddenDecorationDataInB1() {
+        for (String key : new String[] {"block_entities", "entities", "block_ticks", "fluid_ticks"}) {
+            CompoundTag t = chunk(false);
+            ListTag list = new ListTag();
+            CompoundTag item = new CompoundTag();
+            item.putString("id", "minecraft:command_block");
+            list.add(item);
+            t.put(key, list);
+            assertThrows(ChunkNbtInspector.InvalidChunkException.class,
+                    () -> ChunkNbtInspector.inspect(3, -7, t, EXPECT), key);
+        }
+    }
+
+    @Test
     void bitsMatchVanillaSerialization() {
         assertEquals(0, ChunkNbtInspector.blockBits(1));
         assertEquals(4, ChunkNbtInspector.blockBits(2));

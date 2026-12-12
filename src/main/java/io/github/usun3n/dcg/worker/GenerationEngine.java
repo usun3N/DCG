@@ -6,7 +6,10 @@ import io.github.usun3n.dcg.mixin.ChunkMapAccessor;
 import io.github.usun3n.dcg.mixin.ServerChunkCacheInvoker;
 import io.github.usun3n.dcg.task.ChunkBatch;
 import io.github.usun3n.dcg.worker.ipc.IpcProtocol;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -17,6 +20,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -46,17 +51,29 @@ import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 public final class GenerationEngine {
     static final TicketType<ChunkPos> WORKER_TICKET = TicketType.create("dcg_worker", Comparator.comparingLong(ChunkPos::toLong));
     private static final int MAX_WAIT_TICKS = 1200;
+    private static final long MAX_INPUT_BATCH_BYTES = 128L * 1024 * 1024;
+    private static final long THROUGHPUT_WINDOW_NANOS = 10_000_000_000L;
+    private static final boolean FRESH_WORLD = Boolean.getBoolean("dcg.freshWorld");
 
     private final MinecraftServer server;
     private final ConcurrentLinkedQueue<IpcProtocol.Task> incoming = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Long> cancels = new ConcurrentLinkedQueue<>();
+    private volatile boolean cancelAllRequested;
     private final List<Job> jobs = new ArrayList<>();
+    private final Map<ResourceKey<Level>, LongOpenHashSet> reservedChunks = new HashMap<>();
+    private final Map<ResourceKey<Level>, LongOpenHashSet> touchedChunks = new HashMap<>();
+    private final ArrayDeque<long[]> completedWindow = new ArrayDeque<>();
     private final Consumer<IpcProtocol.Result> results;
+    private final ExecutorService sendPool = Executors.newSingleThreadExecutor(r -> {
+        Thread th = new Thread(r, "dcg-worker-send");
+        th.setDaemon(true);
+        return th;
+    });
     private final int maxConcurrent;
 
     private volatile int running;
     private volatile int queued;
-    private double chunksPerSec;
+    private volatile float chunksPerSec;
 
     private enum Stage { PREPARE, GENERATE, COLLECT }
 
@@ -64,8 +81,10 @@ public final class GenerationEngine {
         final IpcProtocol.Task task;
         final ServerLevel level;
         final long startNanos = System.nanoTime();
+        final long[] halo;
         Map<Long, CompoundTag> inputs;
         Stage stage = Stage.PREPARE;
+        boolean reserved;
         int waitTicks;
         int orderIndex;
         final List<CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>>> pending = new ArrayList<>();
@@ -78,6 +97,7 @@ public final class GenerationEngine {
             this.level = level;
             this.target = target;
             this.ticketLevel = ChunkLevel.byStatus(target);
+            this.halo = computeHalo(task);
         }
     }
 
@@ -96,6 +116,15 @@ public final class GenerationEngine {
         cancels.add(taskId);
     }
 
+    /** Cancel all controller-submitted jobs (taskId >= 0), e.g. when controller disconnects. */
+    public void cancelAll() {
+        cancelAllRequested = true;
+    }
+
+    public void shutdown() {
+        sendPool.shutdownNow();
+    }
+
     public int maxConcurrent() {
         return maxConcurrent;
     }
@@ -109,11 +138,22 @@ public final class GenerationEngine {
     }
 
     public float throughput() {
-        return (float) chunksPerSec;
+        return chunksPerSec;
     }
 
     /** Server thread, every tick. */
     public void tick() {
+        if (cancelAllRequested) {
+            cancelAllRequested = false;
+            incoming.removeIf(t -> t.taskId() >= 0);
+            for (Iterator<Job> it = jobs.iterator(); it.hasNext(); ) {
+                Job j = it.next();
+                if (j.task.taskId() >= 0) {
+                    releaseTickets(j);
+                    it.remove();
+                }
+            }
+        }
         Long cancel;
         while ((cancel = cancels.poll()) != null) {
             long id = cancel;
@@ -161,7 +201,8 @@ public final class GenerationEngine {
         Job j = new Job(t, level, target);
         try {
             j.inputs = new HashMap<>();
-            for (ChunkBatch.Entry e : ChunkBatch.decode(t.inputs(), t.outputs().length * 4 * 1024 * 1024)) {
+            int maxBytes = (int) Math.min((long) t.outputs().length * 4L * 1024 * 1024, MAX_INPUT_BATCH_BYTES);
+            for (ChunkBatch.Entry e : ChunkBatch.decode(t.inputs(), maxBytes)) {
                 j.inputs.put(e.pos(), e.data());
             }
         } catch (IOException e) {
@@ -177,8 +218,18 @@ public final class GenerationEngine {
         ChunkMapAccessor acc = (ChunkMapAccessor) chunkMap;
         switch (j.stage) {
             case PREPARE -> {
-                long[] halo = halo(j);
-                for (long[] set : new long[][] {j.task.outputs(), halo}) {
+                LongOpenHashSet dimReserved = reservedChunks.computeIfAbsent(j.level.dimension(), k -> new LongOpenHashSet());
+                for (long pos : j.task.outputs()) {
+                    if (dimReserved.contains(pos)) {
+                        return false; // wait for overlapping local job
+                    }
+                }
+                for (long pos : j.halo) {
+                    if (dimReserved.contains(pos)) {
+                        return false; // wait for overlapping local job
+                    }
+                }
+                for (long[] set : new long[][] {j.task.outputs(), j.halo}) {
                     for (long pos : set) {
                         if (acc.dcg$getVisibleChunkIfPresent(pos) != null || acc.dcg$getUpdatingChunkIfPresent(pos) != null
                                 || acc.dcg$pendingUnloads().containsKey(pos)) {
@@ -191,17 +242,47 @@ public final class GenerationEngine {
                     }
                 }
                 for (long pos : j.task.outputs()) {
+                    dimReserved.add(pos);
+                }
+                for (long pos : j.halo) {
+                    dimReserved.add(pos);
+                }
+                j.reserved = true;
+                LongOpenHashSet dimTouched = touchedChunks.computeIfAbsent(j.level.dimension(), k -> new LongOpenHashSet());
+                for (long pos : j.task.outputs()) {
                     ChunkPos cp = new ChunkPos(pos);
                     chunkMap.write(cp, j.inputs.get(pos)); // null deletes: regenerate from scratch
                     acc.dcg$markPositionReplaceable(cp);
+                    dimTouched.add(pos);
                 }
+                j.inputs = null;
                 // Decorations read a little beyond the chunks they may write. Reset the ring just outside the
                 // outputs to "never generated" so it is regenerated to its minimal status: the result then no
                 // longer depends on what this worker happened to generate there earlier (spec §6A.2, §6A.5).
-                for (long pos : halo) {
-                    ChunkPos cp = new ChunkPos(pos);
-                    chunkMap.write(cp, null);
-                    acc.dcg$markPositionReplaceable(cp);
+                for (long pos : j.halo) {
+                    int cx = ChunkPos.getX(pos);
+                    int cz = ChunkPos.getZ(pos);
+                    if (!FRESH_WORLD || dimTouched.contains(pos) || (Math.abs(cx) <= 24 && Math.abs(cz) <= 24)) {
+                        ChunkPos cp = new ChunkPos(pos);
+                        chunkMap.write(cp, null);
+                        acc.dcg$markPositionReplaceable(cp);
+                    }
+                    dimTouched.add(pos);
+                }
+                if (FRESH_WORLD && j.halo.length == 0 && j.task.outputs().length > 0) {
+                    // Even B1 (CARVERS) causes vanilla to generate neighbor proto-chunks up to HALO chunks away.
+                    int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
+                    for (long pos : j.task.outputs()) {
+                        minX = Math.min(minX, ChunkPos.getX(pos));
+                        maxX = Math.max(maxX, ChunkPos.getX(pos));
+                        minZ = Math.min(minZ, ChunkPos.getZ(pos));
+                        maxZ = Math.max(maxZ, ChunkPos.getZ(pos));
+                    }
+                    for (int x = minX - HALO; x <= maxX + HALO; x++) {
+                        for (int z = minZ - HALO; z <= maxZ + HALO; z++) {
+                            dimTouched.add(ChunkPos.asLong(x, z));
+                        }
+                    }
                 }
                 j.stage = Stage.GENERATE;
                 if (j.task.decorateOrder().length == 0) {
@@ -214,49 +295,81 @@ public final class GenerationEngine {
                 return false;
             }
             case GENERATE -> {
-                for (CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> f : j.pending) {
-                    if (!f.isDone()) {
-                        return false;
+                while (true) {
+                    for (CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> f : j.pending) {
+                        if (!f.isDone()) {
+                            return false;
+                        }
+                        if (f.isCompletedExceptionally() || f.join().right().isPresent()) {
+                            releaseTickets(j);
+                            fail(j.task, "chunk generation failed");
+                            return true;
+                        }
                     }
-                    if (f.isCompletedExceptionally() || f.join().right().isPresent()) {
-                        releaseTickets(j);
-                        fail(j.task, "chunk generation failed");
-                        return true;
+                    j.pending.clear();
+                    if (j.task.decorateOrder().length > 0 && ++j.orderIndex < j.task.decorateOrder().length) {
+                        request(j, j.task.decorateOrder()[j.orderIndex]);
+                        continue; // if already cached/ready, advance without waiting a full tick
                     }
+                    j.stage = Stage.COLLECT;
+                    break;
                 }
-                j.pending.clear();
-                if (j.task.decorateOrder().length > 0 && ++j.orderIndex < j.task.decorateOrder().length) {
-                    request(j, j.task.decorateOrder()[j.orderIndex]);
-                    return false;
-                }
-                j.stage = Stage.COLLECT;
-                return false;
+                return collect(j, acc);
             }
             case COLLECT -> {
-                List<ChunkBatch.Entry> out = new ArrayList<>(j.task.outputs().length);
-                for (long pos : j.task.outputs()) {
-                    ChunkHolder holder = acc.dcg$getUpdatingChunkIfPresent(pos);
-                    if (holder == null) {
-                        holder = acc.dcg$getVisibleChunkIfPresent(pos);
-                    }
-                    ChunkAccess chunk = holder == null ? null : holder.getLastAvailable();
-                    if (chunk == null) {
-                        releaseTickets(j);
-                        fail(j.task, "output " + new ChunkPos(pos) + " not available");
-                        return true;
-                    }
-                    out.add(new ChunkBatch.Entry(pos, ChunkSerializer.write(j.level, chunk)));
-                }
-                byte[] batch = ChunkBatch.encode(out);
-                releaseTickets(j);
-                long millis = (System.nanoTime() - j.startNanos) / 1_000_000;
-                double rate = j.task.outputs().length / Math.max(0.001, millis / 1000.0);
-                chunksPerSec = chunksPerSec == 0 ? rate : chunksPerSec * 0.8 + rate * 0.2;
-                results.accept(new IpcProtocol.Result(j.task.taskId(), true, "", millis, batch));
-                return true;
+                return collect(j, acc);
             }
         }
         return true;
+    }
+
+    private boolean collect(Job j, ChunkMapAccessor acc) {
+        List<ChunkBatch.Entry> out = new ArrayList<>(j.task.outputs().length);
+        for (long pos : j.task.outputs()) {
+            ChunkHolder holder = acc.dcg$getUpdatingChunkIfPresent(pos);
+            if (holder == null) {
+                holder = acc.dcg$getVisibleChunkIfPresent(pos);
+            }
+            ChunkAccess chunk = holder == null ? null : holder.getLastAvailable();
+            if (chunk == null) {
+                releaseTickets(j);
+                fail(j.task, "output " + new ChunkPos(pos) + " not available");
+                return true;
+            }
+            out.add(new ChunkBatch.Entry(pos, ChunkSerializer.write(j.level, chunk)));
+        }
+        releaseTickets(j);
+        long nowNanos = System.nanoTime();
+        long millis = (nowNanos - j.startNanos) / 1_000_000;
+        if (j.task.taskId() >= 0) {
+            recordThroughput(nowNanos, j.task.outputs().length);
+        }
+        long taskId = j.task.taskId();
+        sendPool.execute(() -> {
+            try {
+                byte[] batch = ChunkBatch.encode(out);
+                results.accept(new IpcProtocol.Result(taskId, true, "", millis, batch));
+            } catch (IOException | RuntimeException e) {
+                DcgMod.LOGGER.error("[DCG] worker failed to encode result for task {}", taskId, e);
+                results.accept(new IpcProtocol.Result(taskId, false, "encode failed: " + e, millis, new byte[0]));
+            }
+        });
+        return true;
+    }
+
+    private void recordThroughput(long nowNanos, int chunks) {
+        completedWindow.addLast(new long[] {nowNanos, chunks});
+        long cutoff = nowNanos - THROUGHPUT_WINDOW_NANOS;
+        while (!completedWindow.isEmpty() && completedWindow.peekFirst()[0] < cutoff) {
+            completedWindow.pollFirst();
+        }
+        long total = 0;
+        for (long[] entry : completedWindow) {
+            total += entry[1];
+        }
+        long oldest = completedWindow.isEmpty() ? nowNanos : completedWindow.peekFirst()[0];
+        double windowSec = Math.max(1.0, (nowNanos - oldest) / 1_000_000_000.0);
+        chunksPerSec = (float) (total / windowSec);
     }
 
     /**
@@ -267,20 +380,20 @@ public final class GenerationEngine {
     static final int HALO = Integer.getInteger("dcg.haloRadius", 8);
 
     /** Pregen only: chunks within {@link #HALO} of the output range but not in it. */
-    private static long[] halo(Job j) {
-        if (j.task.decorateOrder().length == 0) {
+    private static long[] computeHalo(IpcProtocol.Task task) {
+        if (task.decorateOrder().length == 0) {
             return new long[0];
         }
         int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
-        Set<Long> outputs = new HashSet<>();
-        for (long pos : j.task.outputs()) {
+        LongOpenHashSet outputs = new LongOpenHashSet(task.outputs().length);
+        for (long pos : task.outputs()) {
             outputs.add(pos);
             minX = Math.min(minX, ChunkPos.getX(pos));
             maxX = Math.max(maxX, ChunkPos.getX(pos));
             minZ = Math.min(minZ, ChunkPos.getZ(pos));
             maxZ = Math.max(maxZ, ChunkPos.getZ(pos));
         }
-        List<Long> out = new ArrayList<>();
+        LongArrayList out = new LongArrayList();
         for (int x = minX - HALO; x <= maxX + HALO; x++) {
             for (int z = minZ - HALO; z <= maxZ + HALO; z++) {
                 long pos = ChunkPos.asLong(x, z);
@@ -289,7 +402,7 @@ public final class GenerationEngine {
                 }
             }
         }
-        return out.stream().mapToLong(Long::longValue).toArray();
+        return out.toLongArray();
     }
 
     private void request(Job j, long pos) {
@@ -306,6 +419,18 @@ public final class GenerationEngine {
             j.level.getChunkSource().chunkMap.getDistanceManager().removeTicket(WORKER_TICKET, cp, j.ticketLevel, cp);
         }
         j.ticketed.clear();
+        if (j.reserved) {
+            j.reserved = false;
+            LongOpenHashSet dimReserved = reservedChunks.get(j.level.dimension());
+            if (dimReserved != null) {
+                for (long pos : j.task.outputs()) {
+                    dimReserved.remove(pos);
+                }
+                for (long pos : j.halo) {
+                    dimReserved.remove(pos);
+                }
+            }
+        }
     }
 
     private void fail(IpcProtocol.Task t, String why) {

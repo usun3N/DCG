@@ -49,4 +49,10 @@ class UploadAssemblerTest {
         Digest128 d = Digest128.of(data);
         assertNull(u.complete(P, 9, 999, d.hi(), d.lo()));
     }
+
+    @Test
+    void rejectsTotalExceedingMaxUploadBytes() {
+        UploadAssembler u = new UploadAssembler();
+        assertFalse(u.fragment(P, 10, 0, 100_000, new byte[] {1}));
+    }
 }
