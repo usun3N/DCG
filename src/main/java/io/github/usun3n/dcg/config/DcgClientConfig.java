@@ -35,7 +35,7 @@ public final class DcgClientConfig {
         WORKER_MAX_THREADS = b.comment("Generation threads. 0 = logical cores - 2 (min 1).")
                 .defineInRange("maxThreads", 0, 0, 256);
         WORKER_FPS_FLOOR = b.comment("Stop accepting tasks below this FPS.")
-                .defineInRange("fpsFloor", 60, 0, 1000);
+                .defineInRange("fpsFloor", 30, 0, 1000);
         WORKER_MEMORY_MB = b.comment("Worker max heap (-Xmx) in MiB.")
                 .defineInRange("memoryMB", 2560, 512, 65_536);
         WORKER_JAVA_PATH = b.comment("Java 17 executable for the worker. Empty = same as the client.")
