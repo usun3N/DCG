@@ -31,6 +31,19 @@ class FingerprintTest {
     }
 
     @Test
+    void normalizedModifiersSortInnerArraysButKeepFeatureStepPositions() {
+        String a = Fingerprint.canonicalNormalizedModifiers(JsonParser.parseString(
+                "{\"carvers\":{\"air\":[\"b:cave\",\"a:cave\"]},\"features\":[[\"f2\",\"f1\"],[\"g1\"]],\"spawners\":{\"monster\":[{\"type\":\"z\",\"weight\":10},{\"type\":\"a\",\"weight\":5}]}}"));
+        String b = Fingerprint.canonicalNormalizedModifiers(JsonParser.parseString(
+                "{\"spawners\":{\"monster\":[{\"weight\":5,\"type\":\"a\"},{\"type\":\"z\",\"weight\":10}]},\"features\":[[\"f1\",\"f2\"],[\"g1\"]],\"carvers\":{\"air\":[\"a:cave\",\"b:cave\"]}}"));
+        assertEquals(a, b);
+        // Swapping decoration steps (0 vs 1) MUST still produce a different result
+        String swappedSteps = Fingerprint.canonicalNormalizedModifiers(JsonParser.parseString(
+                "{\"carvers\":{\"air\":[\"a:cave\",\"b:cave\"]},\"features\":[[\"g1\"],[\"f1\",\"f2\"]],\"spawners\":{\"monster\":[{\"type\":\"a\",\"weight\":5},{\"type\":\"z\",\"weight\":10}]}}"));
+        assertTrue(!a.equals(swappedSteps));
+    }
+
+    @Test
     void overallIsOrderIndependent() {
         assertEquals(Fingerprint.overall(Map.of("a", "1", "b", "2")),
                 Fingerprint.overall(new java.util.LinkedHashMap<>(Map.of("b", "2", "a", "1"))));

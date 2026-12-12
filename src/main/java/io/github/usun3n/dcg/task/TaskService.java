@@ -448,9 +448,29 @@ public final class TaskService {
                     settleWithoutSecondOpinion(t);
                     break;
                 }
-                assign(t, w, now, DcgServerConfig.B1_LEASE_MS.get());
+                assign(t, w, now, b1LeaseMs(w, t.outputs.length));
             }
         }
+    }
+
+    private long b1LeaseMs(WorkerInfo w, int chunksPerTask) {
+        float bench = w.status == null ? 0f : w.status.benchB1();
+        return b1LeaseMs(DcgServerConfig.B1_LEASE_MS.get(), w.inflight.size(), chunksPerTask, bench, w.throughput());
+    }
+
+    /**
+     * Adaptive B1 lease: keeps the configured floor (default 5 s) on fast vanilla worlds, and scales
+     * up (capped at 30 s) on heavy terrain modpacks when a worker runs many concurrent tiles so
+     * in-flight tiles do not expire just before finishing.
+     */
+    static long b1LeaseMs(long baseLeaseMs, int inflightCount, int chunksPerTask, float benchB1, float liveThroughput) {
+        double rate = benchB1 > 0f ? benchB1 : liveThroughput;
+        if (rate <= 0.1) {
+            return baseLeaseMs;
+        }
+        double totalChunks = (long) (inflightCount + 1) * Math.max(1, chunksPerTask);
+        long estimatedMs = (long) Math.ceil(totalChunks / Math.max(2.0, rate) * 1500.0);
+        return Math.max(baseLeaseMs, Math.min(30_000L, estimatedMs));
     }
 
     /**
@@ -485,7 +505,7 @@ public final class TaskService {
                     && now - t.assignments.get(0).issuedMs() > after) {
                 WorkerInfo w = pickWorker(t, false);
                 if (w != null) {
-                    assign(t, w, now, DcgServerConfig.B1_LEASE_MS.get());
+                    assign(t, w, now, b1LeaseMs(w, t.outputs.length));
                 }
             }
         }

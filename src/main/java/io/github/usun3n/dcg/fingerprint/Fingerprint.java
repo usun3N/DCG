@@ -88,8 +88,8 @@ public final class Fingerprint {
             Biome b = biomes.get(id);
             var info = b.modifiableBiomeInfo().get();
             modified.append(id).append('=')
-                    .append(encode(BiomeGenerationSettings.CODEC.codec(), info.generationSettings(), ops)).append('|')
-                    .append(encode(MobSpawnSettings.CODEC.codec(), info.mobSpawnSettings(), ops)).append('\n');
+                    .append(encodeNormalized(BiomeGenerationSettings.CODEC.codec(), info.generationSettings(), ops)).append('|')
+                    .append(encodeNormalized(MobSpawnSettings.CODEC.codec(), info.mobSpawnSettings(), ops)).append('\n');
         }
         out.put("biome_modified", sha(modified.toString()));
 
@@ -97,7 +97,7 @@ public final class Fingerprint {
         StringBuilder smod = new StringBuilder();
         for (ResourceLocation id : sorted(structures.keySet())) {
             Structure s = structures.get(id);
-            smod.append(id).append('=').append(encode(Structure.StructureSettings.CODEC.codec(),
+            smod.append(id).append('=').append(encodeNormalized(Structure.StructureSettings.CODEC.codec(),
                     s.modifiableStructureInfo().get().structureSettings(), ops)).append('\n');
         }
         out.put("structure_modified", sha(smod.toString()));
@@ -159,6 +159,79 @@ public final class Fingerprint {
                     .orElse("unencodable:" + value.getClass().getName());
         } catch (RuntimeException e) {
             return "error:" + e.getClass().getName();
+        }
+    }
+
+    private static <T> String encodeNormalized(Codec<T> codec, T value, DynamicOps<JsonElement> ops) {
+        try {
+            return codec.encodeStart(ops, value)
+                    .map(Fingerprint::canonicalNormalizedModifiers)
+                    .result()
+                    .orElse("unencodable:" + value.getClass().getName());
+        } catch (RuntimeException e) {
+            return "error:" + e.getClass().getName();
+        }
+    }
+
+    /**
+     * Canonical JSON for Forge-modified biome/structure info: Forge/mod biome modifiers may append
+     * features, carvers, or mob spawners in non-deterministic registry/HashMap order across JVMs.
+     * Sort the elements within each inner list while preserving outer {@code features} decoration
+     * step positions (0..10).
+     */
+    static String canonicalNormalizedModifiers(JsonElement e) {
+        StringBuilder sb = new StringBuilder();
+        canonicalNormalized(e, null, sb);
+        return sb.toString();
+    }
+
+    private static void canonicalNormalized(JsonElement e, String parentKey, StringBuilder sb) {
+        if (e == null || e.isJsonNull()) {
+            sb.append("null");
+        } else if (e.isJsonObject()) {
+            JsonObject o = e.getAsJsonObject();
+            sb.append('{');
+            boolean first = true;
+            for (String k : new java.util.TreeSet<>(o.keySet())) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append('"').append(k).append("\":");
+                canonicalNormalized(o.get(k), k, sb);
+            }
+            sb.append('}');
+        } else if (e.isJsonArray()) {
+            JsonArray a = e.getAsJsonArray();
+            if ("features".equals(parentKey)) {
+                // Keep outer decoration step indices in order; sort each step's inner feature array.
+                sb.append('[');
+                for (int i = 0; i < a.size(); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    canonicalNormalized(a.get(i), "features_step", sb);
+                }
+                sb.append(']');
+            } else {
+                List<String> items = new ArrayList<>(a.size());
+                for (int i = 0; i < a.size(); i++) {
+                    StringBuilder item = new StringBuilder();
+                    canonicalNormalized(a.get(i), null, item);
+                    items.add(item.toString());
+                }
+                items.sort(null);
+                sb.append('[');
+                for (int i = 0; i < items.size(); i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(items.get(i));
+                }
+                sb.append(']');
+            }
+        } else {
+            sb.append(e);
         }
     }
 
